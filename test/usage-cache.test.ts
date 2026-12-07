@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import {
   fetchAgyUsage,
   formatAgyUsageReport,
   formatUsageAge,
+  parseAgyAuthEmailFromLog,
   prewarmAgyUsage,
   readCachedAgyUsage,
   USAGE_CACHE_FRESH_MS,
@@ -43,6 +46,7 @@ const SAMPLE_USAGE_JSON = JSON.stringify({
 });
 
 const SAMPLE_REPORT: AgyUsageReport = {
+  accountEmailChecked: true,
   groups: [
     {
       name: "Gemini Models",
@@ -303,4 +307,181 @@ test("usage formatting puts `in <remaining>` before `(<date>)`, hides epoch-0 re
     `expected distinct accent/dim colors for countdown vs date, got:\n${rendered}`,
   );
   view.dispose();
+});
+
+test("parseAgyAuthEmailFromLog extracts authenticated account email from agy --log-file output", () => {
+  const sampleLog = [
+    "I1207 12:20:00.123456 1234 server_oauth.go:221] applyAuthResult: email=alice@example.com, authMethod=consumer, quotaProject=",
+    "I1207 12:20:00.123500 1234 server_oauth.go:226] OAuth: authenticated successfully as alice@example.com",
+  ].join("\n");
+  assert.equal(parseAgyAuthEmailFromLog(sampleLog), "alice@example.com");
+
+  assert.equal(
+    parseAgyAuthEmailFromLog("I1207 12:20:00 server_oauth.go:221] applyAuthResult: email=first@example.com, authMethod=consumer"),
+    "first@example.com",
+  );
+  assert.equal(
+    parseAgyAuthEmailFromLog(
+      [
+        "I1207 12:20:00 server_oauth.go:221] applyAuthResult: email=old@example.com, authMethod=consumer",
+        "I1207 12:20:01 server_oauth.go:226] OAuth: authenticated successfully as latest@example.com",
+      ].join("\n"),
+    ),
+    "latest@example.com",
+  );
+  assert.equal(
+    parseAgyAuthEmailFromLog("I1207 12:20:00 server_oauth.go:221] applyAuthResult: email=, authMethod=consumer"),
+    undefined,
+  );
+  assert.equal(parseAgyAuthEmailFromLog(""), undefined);
+});
+
+test("fetchAgyUsage extracts accountEmail via temporary --log-file, caches it, and removes the temp log", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "agy-usage-email-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cachePath = path.join(dir, "usage-cache.json");
+
+  let observedLogPath: string | undefined;
+  const execFileOverride = (
+    _file: string,
+    args: readonly string[],
+    _opts: unknown,
+    cb: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    const flagIdx = args.indexOf("--log-file");
+    assert.equal(flagIdx, 0, `expected --log-file as global leading flag, got args: ${JSON.stringify(args)}`);
+    observedLogPath = args[flagIdx + 1];
+    assert.ok(observedLogPath, "expected non-empty temp log file path");
+    void writeFile(
+      observedLogPath,
+      "I1207 12:20:00 server_oauth.go:226] OAuth: authenticated successfully as dev.user@gmail.com\n",
+      "utf8",
+    ).then(() => cb(null, SAMPLE_USAGE_JSON, ""));
+  };
+
+  const report = await fetchAgyUsage({ cachePath, execFileOverride });
+  assert.equal(report.accountEmail, "dev.user@gmail.com");
+  assert.ok(observedLogPath);
+  assert.equal(existsSync(observedLogPath), false, "temporary agy log file must be removed after fetch");
+  assert.equal(existsSync(path.dirname(observedLogPath)), false, "temporary agy log dir must be removed after fetch");
+
+  const cached = readCachedAgyUsage(cachePath);
+  assert.equal(cached?.report.accountEmail, "dev.user@gmail.com");
+});
+
+test("AgyUsagePickerView renders accountEmail beside Antigravity Quota header and truncates cleanly on narrow widths", () => {
+  const now = new Date("2026-12-02T04:00:00Z");
+  const report: AgyUsageReport = {
+    ...SAMPLE_REPORT,
+    accountEmail: "very.long.account.name@example.com",
+  };
+
+  const plain = formatAgyUsageReport(report, now);
+  assert.ok(plain.startsWith("Account: very.long.account.name@example.com\n\n"));
+
+  const view = new AgyUsagePickerView(
+    { requestRender() {} } as any,
+    createMockTheme(),
+    { report, fetchedAt: now.getTime() },
+    async () => report,
+    () => {},
+    { now: () => now.getTime() },
+  );
+
+  const wideLines = view.render(90);
+  assert.ok(
+    wideLines[0]!.includes("Antigravity Quota · very.long.account.name@example.com"),
+    `expected email beside title in top border, got: ${wideLines[0]}`,
+  );
+  assert.equal(visibleWidth(wideLines[0]!), 90);
+  assert.equal(visibleWidth(wideLines[wideLines.length - 1]!), 90);
+
+  const narrowLines = view.render(36);
+  assert.ok(
+    narrowLines[0]!.includes("Antigravity Quota · ") && narrowLines[0]!.includes("…"),
+    `expected truncated email in narrow top border, got: ${narrowLines[0]}`,
+  );
+  assert.equal(visibleWidth(narrowLines[0]!), 36);
+  assert.equal(visibleWidth(narrowLines[narrowLines.length - 1]!), 36);
+  view.dispose();
+});
+
+test("legacy <60s usage cache missing accountEmailChecked refreshes immediately in AgyUsagePickerView and prewarmAgyUsage, while checked non-OAuth cache stays fresh", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "agy-usage-legacy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cachePath = path.join(dir, "usage-cache.json");
+  const now = 1_796_621_550_000;
+
+  // 1. Simulate a 34s-old cache written before reload without accountEmail or accountEmailChecked.
+  const legacyReport: AgyUsageReport = { groups: SAMPLE_REPORT.groups };
+  writeCachedAgyUsage(legacyReport, now - 34_000, cachePath);
+  const legacyCached = readCachedAgyUsage(cachePath)!;
+  assert.equal(legacyCached.report.accountEmail, undefined);
+  assert.equal(legacyCached.report.accountEmailChecked, undefined);
+
+  let viewFetchCalls = 0;
+  const refreshedReport: AgyUsageReport = {
+    ...SAMPLE_REPORT,
+    accountEmail: "reloaded@gmail.com",
+    accountEmailChecked: true,
+  };
+  const view = new AgyUsagePickerView(
+    { requestRender() {} } as any,
+    createMockTheme(),
+    legacyCached,
+    async () => {
+      viewFetchCalls += 1;
+      return refreshedReport;
+    },
+    () => {},
+    { now: () => now },
+  );
+  assert.equal(viewFetchCalls, 1, "expected immediate background refresh when legacy cache lacks accountEmailChecked");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(view.render(90)[0]!.includes("Antigravity Quota · reloaded@gmail.com"));
+  view.dispose();
+
+  // 2. prewarmAgyUsage also refreshes a <120s legacy cache lacking accountEmailChecked,
+  //    and records accountEmailChecked=true even if no OAuth email was logged (e.g. API key auth).
+  let execCalls = 0;
+  const execNoEmail = (
+    _file: string,
+    _args: readonly string[],
+    _opts: unknown,
+    cb: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    execCalls += 1;
+    cb(null, SAMPLE_USAGE_JSON, "");
+  };
+  const warmedLegacy = await prewarmAgyUsage({ cachePath, execFileOverride: execNoEmail, now });
+  assert.equal(warmedLegacy, true);
+  assert.equal(execCalls, 1);
+
+  const nonOAuthCached = readCachedAgyUsage(cachePath)!;
+  assert.equal(nonOAuthCached.report.accountEmail, undefined);
+  assert.equal(nonOAuthCached.report.accountEmailChecked, true);
+
+  // 3. Subsequent prewarm and AgyUsagePickerView do NOT re-fetch while fresh when accountEmailChecked=true.
+  const skippedChecked = await prewarmAgyUsage({
+    cachePath,
+    execFileOverride: execNoEmail,
+    now: nonOAuthCached.fetchedAt + 10_000,
+  });
+  assert.equal(skippedChecked, false);
+  assert.equal(execCalls, 1);
+
+  let checkedViewFetches = 0;
+  const checkedView = new AgyUsagePickerView(
+    { requestRender() {} } as any,
+    createMockTheme(),
+    nonOAuthCached,
+    async () => {
+      checkedViewFetches += 1;
+      return nonOAuthCached.report;
+    },
+    () => {},
+    { now: () => nonOAuthCached.fetchedAt + 10_000 },
+  );
+  assert.equal(checkedViewFetches, 0, "checked non-OAuth cache should not auto-refresh while <60s old");
+  checkedView.dispose();
 });

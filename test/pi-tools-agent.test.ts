@@ -355,6 +355,31 @@ test("detachAgyConversationBridgeMetadata and sweepStalePiToolsConversations str
   const cleanedJson = JSON.parse(await readFile(metaJsonPath, "utf8"));
   assert.equal(cleanedJson.conversations[cid].summary.AgentName, "");
   assert.deepEqual(cleanedJson.conversations[cid].summary.WorkspaceURIs, [projectUri]);
+
+  // Live Pi PID conversation with a rotated/deleted bridge dir (e.g. after /reload)
+  // must NOT be swept or touched while its ownerPid is still alive!
+  const liveCid = "c712ff44-3d3e-421a-a25a-09e38c65f65c";
+  const liveAgent = `pi-tools-${process.pid}-11111111-2222-3333-4444-555555555555`;
+  const liveConvDb = new DatabaseSync(path.join(baseDir, "conversations", `${liveCid}.db`));
+  liveConvDb.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
+  liveConvDb
+    .prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)")
+    .run(Buffer.concat([pbField(1, bridgeUri), pbField(4, liveAgent), pbField(6, liveCid)]));
+  liveConvDb.close();
+
+  const sumDb2 = new DatabaseSync(path.join(baseDir, "conversation_summaries.db"));
+  sumDb2
+    .prepare(
+      "INSERT INTO conversation_summaries (conversation_id, agent_name, workspace_uris, raw_summary) VALUES (?, ?, ?, ?)",
+    )
+    .run(liveCid, liveAgent, JSON.stringify([bridgeUri, projectUri]), summaryBlob);
+  sumDb2.close();
+
+  assert.equal(
+    sweepStalePiToolsConversations(home, process.pid),
+    0,
+    "must not sweep conversation owned by a live Pi PID even after bridge directory rotation",
+  );
 });
 
 test("formatAgySubagentsLivePreviewLines renders multi-line stack for running /teamwork and /boost subagents", async (t) => {
@@ -1716,8 +1741,8 @@ test("deleteDisposableAgyConversation recursively deletes subagent trees and cle
   }
 });
 
-test("reduceAgyStream strips invisible U+FFF9-U+FFFB chars without truncating subsequent deltas and RECOMMENDED_AGY_VERSION is 1.5.24", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.24");
+test("reduceAgyStream strips invisible U+FFF9-U+FFFB chars without truncating subsequent deltas and RECOMMENDED_AGY_VERSION is 1.5.25", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.25");
   assert.equal(stripHallucinatedTurnSuffix("hello \uFFF9code\uFFFA\uFFFB world"), "hello code world");
 
   const stream = [

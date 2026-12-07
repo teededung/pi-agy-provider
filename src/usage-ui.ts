@@ -31,6 +31,7 @@ import {
   USAGE_CACHE_FRESH_MS,
   usageBarParts,
   usageQuotaTone,
+  usageReportHasEmailState,
   usageWindowLabel,
   type AgyUsageBucket,
   type AgyUsageReport,
@@ -88,7 +89,7 @@ export class AgyUsagePickerView implements Component {
     this.now = options.now ?? (() => Date.now());
 
     const freshMs = options.freshMs ?? USAGE_CACHE_FRESH_MS;
-    if (this.now() - this.fetchedAt >= freshMs) {
+    if (!usageReportHasEmailState(this.report) || this.now() - this.fetchedAt >= freshMs) {
       this.startRefresh();
     }
   }
@@ -206,9 +207,42 @@ export class AgyUsagePickerView implements Component {
     const innerW = safeWidth - 2;
     const b = (s: string) => this.theme.fg("border", s);
 
-    const title = " Antigravity Quota ";
-    const titleFill = Math.max(0, innerW - visibleWidth(title));
-    const top = `${b("╭")}${this.theme.bold(this.theme.fg("accent", title))}${b("─".repeat(titleFill) + "╮")}`;
+    const titleText = " Antigravity Quota";
+    const email = this.report.accountEmail?.trim();
+    let headerRendered: string;
+    let headerWidth: number;
+    if (email) {
+      const separator = " · ";
+      const trailingSpace = " ";
+      const maxEmailW =
+        innerW -
+        visibleWidth(titleText) -
+        visibleWidth(separator) -
+        visibleWidth(trailingSpace) -
+        1;
+      if (maxEmailW >= 6) {
+        const clippedEmail = truncateToWidth(email, maxEmailW, "…");
+        headerRendered =
+          this.theme.bold(this.theme.fg("accent", titleText)) +
+          this.theme.fg("dim", separator) +
+          this.theme.fg("muted", `${clippedEmail}${trailingSpace}`);
+        headerWidth =
+          visibleWidth(titleText) +
+          visibleWidth(separator) +
+          visibleWidth(clippedEmail) +
+          visibleWidth(trailingSpace);
+      } else {
+        const plainTitle = `${titleText} `;
+        headerRendered = this.theme.bold(this.theme.fg("accent", plainTitle));
+        headerWidth = visibleWidth(plainTitle);
+      }
+    } else {
+      const plainTitle = `${titleText} `;
+      headerRendered = this.theme.bold(this.theme.fg("accent", plainTitle));
+      headerWidth = visibleWidth(plainTitle);
+    }
+    const titleFill = Math.max(0, innerW - headerWidth);
+    const top = `${b("╭")}${headerRendered}${b("─".repeat(titleFill) + "╮")}`;
 
     const content: string[] = [""];
     const nowDate = new Date(this.now());

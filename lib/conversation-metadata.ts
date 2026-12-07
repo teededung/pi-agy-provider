@@ -958,9 +958,49 @@ export function stripAgySummaryBridgeMetadata(buf: Uint8Array): Buffer {
  * agy's local conversation database and summary caches. Runs synchronously so it
  * is safe in `session_shutdown`, mode/session switches, and `process.on("exit")`.
  */
+function stripBridgeMetadataFromJsonCache(
+  conversationIds: Iterable<string>,
+  homeDirectory: string,
+): boolean {
+  const metadataPath = agyConversationMetadataPath(homeDirectory);
+  if (!existsSync(metadataPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
+    const conversations = record(parsed.conversations);
+    if (!conversations) return false;
+    let jsonChanged = false;
+    for (const conversationId of conversationIds) {
+      const entry = record(conversations[conversationId]);
+      const summary = record(entry?.summary) ?? entry;
+      if (!summary) continue;
+      if (isPiToolsAgentName(summary.AgentName)) {
+        summary.AgentName = "";
+        jsonChanged = true;
+      }
+      if (Array.isArray(summary.WorkspaceURIs)) {
+        const filtered = summary.WorkspaceURIs.filter(
+          (u): u is string => typeof u === "string" && !isBridgeWorkspaceUri(u),
+        );
+        if (filtered.length !== summary.WorkspaceURIs.length) {
+          summary.WorkspaceURIs = filtered;
+          jsonChanged = true;
+        }
+      }
+    }
+    if (jsonChanged) {
+      writeFileSync(metadataPath, JSON.stringify(parsed), "utf-8");
+      return true;
+    }
+  } catch {
+    // Best-effort
+  }
+  return false;
+}
+
 export function detachAgyConversationBridgeMetadata(
   conversationId: string | undefined,
   homeDirectory = os.homedir(),
+  options?: { skipMetadataJson?: boolean },
 ): boolean {
   if (!conversationId || !/^[0-9a-f-]{36}$/i.test(conversationId)) return false;
   const baseDir = path.join(homeDirectory, ".gemini", "antigravity-cli");
@@ -1057,35 +1097,9 @@ export function detachAgyConversationBridgeMetadata(
   }
 
   // 3. Strip from cache/conversation_metadata.json
-  const metadataPath = agyConversationMetadataPath(homeDirectory);
-  if (existsSync(metadataPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
-      const conversations = record(parsed.conversations);
-      const entry = record(conversations?.[conversationId]);
-      const summary = record(entry?.summary) ?? entry;
-      if (summary) {
-        let jsonChanged = false;
-        if (isPiToolsAgentName(summary.AgentName)) {
-          summary.AgentName = "";
-          jsonChanged = true;
-        }
-        if (Array.isArray(summary.WorkspaceURIs)) {
-          const filtered = summary.WorkspaceURIs.filter(
-            (u): u is string => typeof u === "string" && !isBridgeWorkspaceUri(u),
-          );
-          if (filtered.length !== summary.WorkspaceURIs.length) {
-            summary.WorkspaceURIs = filtered;
-            jsonChanged = true;
-          }
-        }
-        if (jsonChanged) {
-          writeFileSync(metadataPath, JSON.stringify(parsed), "utf-8");
-          modified = true;
-        }
-      }
-    } catch {
-      // Best-effort
+  if (!options?.skipMetadataJson) {
+    if (stripBridgeMetadataFromJsonCache([conversationId], homeDirectory)) {
+      modified = true;
     }
   }
 
@@ -1222,10 +1236,11 @@ export function sweepStalePiToolsConversations(
         const agentMatch = /^pi-tools-(\d+)-/.exec(row.agent_name ?? "");
         if (agentMatch) {
           const ownerPid = Number(agentMatch[1]);
-          if (ownerPid !== currentPid && !isPidAlive(ownerPid)) {
-            candidates.add(cid);
+          if (ownerPid === currentPid || isPidAlive(ownerPid)) {
             continue;
           }
+          candidates.add(cid);
+          continue;
         }
         if (row.workspace_uris?.includes("/antigravity/bridges/")) {
           try {
@@ -1259,8 +1274,13 @@ export function sweepStalePiToolsConversations(
 
   let cleaned = 0;
   for (const cid of candidates) {
-    if (detachAgyConversationBridgeMetadata(cid, homeDirectory)) {
+    if (detachAgyConversationBridgeMetadata(cid, homeDirectory, { skipMetadataJson: true })) {
       cleaned += 1;
+    }
+  }
+  if (candidates.size > 0) {
+    if (stripBridgeMetadataFromJsonCache(candidates, homeDirectory) && cleaned === 0) {
+      cleaned = 1;
     }
   }
 

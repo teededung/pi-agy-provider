@@ -24,7 +24,23 @@ test("agy 1.5.22: supportsAgyUsageSubcommand and buildAgyUsageArgs switch to `ag
   assert.equal(supportsAgyUsageSubcommand("1.5.24"), true);
 
   assert.deepEqual(buildAgyUsageArgs(30_000, true), ["usage", "--json"]);
+  assert.deepEqual(buildAgyUsageArgs(30_000, true, "/tmp/agy.log"), [
+    "--log-file",
+    "/tmp/agy.log",
+    "usage",
+    "--json",
+  ]);
   assert.deepEqual(buildAgyUsageArgs(30_000, false), [
+    "--print",
+    "/usage",
+    "--output-format",
+    "json",
+    "--print-timeout",
+    "30s",
+  ]);
+  assert.deepEqual(buildAgyUsageArgs(30_000, false, "/tmp/agy.log"), [
+    "--log-file",
+    "/tmp/agy.log",
     "--print",
     "/usage",
     "--output-format",

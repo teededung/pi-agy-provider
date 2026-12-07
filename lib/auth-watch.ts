@@ -8,7 +8,8 @@
  * on-disk auth state changes externally.
  */
 
-import { watch as fsWatch, type FSWatcher } from "node:fs";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { mkdirSync, watch as fsWatch, writeFileSync, type FSWatcher } from "node:fs";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,21 +25,30 @@ export function resolveAgyIdleReleaseMs(env: NodeJS.ProcessEnv = process.env): n
   return Math.floor(parsed);
 }
 
-export function defaultAgyAppStoragePath(
+export function defaultAgyAppSupportDir(
   homeDir = os.homedir(),
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const joiner = platform === "win32" ? path.win32 : path.posix;
   if (platform === "darwin") {
-    return joiner.join(homeDir, "Library", "Application Support", "Antigravity", "app_storage.json");
+    return joiner.join(homeDir, "Library", "Application Support", "Antigravity");
   }
   if (platform === "win32") {
     const appData = env.APPDATA?.trim() || joiner.join(homeDir, "AppData", "Roaming");
-    return joiner.join(appData, "Antigravity", "app_storage.json");
+    return joiner.join(appData, "Antigravity");
   }
   const xdgConfig = env.XDG_CONFIG_HOME?.trim() || joiner.join(homeDir, ".config");
-  return joiner.join(xdgConfig, "Antigravity", "app_storage.json");
+  return joiner.join(xdgConfig, "Antigravity");
+}
+
+export function defaultAgyAppStoragePath(
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const joiner = platform === "win32" ? path.win32 : path.posix;
+  return joiner.join(defaultAgyAppSupportDir(homeDir, platform, env), "app_storage.json");
 }
 
 export function defaultAgyAuthSignalPaths(
@@ -47,12 +57,36 @@ export function defaultAgyAuthSignalPaths(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const joiner = platform === "win32" ? path.win32 : path.posix;
+  const appSupportDir = defaultAgyAppSupportDir(homeDir, platform, env);
+  const piAgentDir = env.PI_CODING_AGENT_DIR?.trim() || joiner.join(homeDir, ".pi", "agent");
   return [
     joiner.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    joiner.join(homeDir, ".gemini", "antigravity-cli", "credential-user-scope"),
+    joiner.join(homeDir, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"),
     joiner.join(homeDir, ".gemini", "jetski-standalone-oauth-token"),
     joiner.join(homeDir, ".gemini", "google_accounts.json"),
-    defaultAgyAppStoragePath(homeDir, platform, env),
+    joiner.join(appSupportDir, "app_storage.json"),
+    joiner.join(appSupportDir, "credential-user-scope"),
+    joiner.join(piAgentDir, "antigravity", "auth-epoch"),
   ];
+}
+
+/**
+ * Write a credential-free numeric timestamp marker (`<agentDir>/antigravity/auth-epoch`)
+ * so sibling Pi tabs wake up via `fs.watch` and recycle warm `agy` processes even when
+ * an account switch mutates only OS keyring state.
+ */
+export function touchAgyAuthEpoch(agentDir: string = getAgentDir()): void {
+  try {
+    const dir = path.join(agentDir, "antigravity");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "auth-epoch"), `${Date.now()}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch {
+    // Best-effort cross-tab signal; never fail auth commands on read-only FS.
+  }
 }
 
 /**

@@ -8,8 +8,8 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes ACP session/fork & -32002 missing-session, `agy usage` subcommand, multi-edit `edit_file`, Orchestrator settings, and background-resume/swarm fixes through agy 1.5.24. */
-export const RECOMMENDED_AGY_VERSION = "1.5.24";
+/** Soft target: includes ACP autoReview & session/fork, keyring fallback token retention, 5h limit handling, `agy usage` subcommand, and multi-edit `edit_file` through agy 1.5.25. */
+export const RECOMMENDED_AGY_VERSION = "1.5.25";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export function isBelowRecommendedAgy(version: string | undefined): boolean {
@@ -106,10 +106,38 @@ export interface CheckAgyBinaryOptions {
   ) => Promise<string>;
 }
 
-let cachedSuccess: { key: string; result: AgyBinarySuccess } | undefined;
+type CachedAgyBinaryEntry = { key: string; result: AgyBinarySuccess };
+
+const GLOBAL_BINARY_CACHE_SYMBOL = Symbol.for("pi-agy-provider.binaryCache");
+
+let cachedSuccess: CachedAgyBinaryEntry | undefined;
+let inFlightDefaultCheck: Promise<AgyBinaryCheck> | undefined;
+
+function readGlobalBinaryCache(): CachedAgyBinaryEntry | undefined {
+  return (globalThis as Record<symbol, CachedAgyBinaryEntry | undefined>)[
+    GLOBAL_BINARY_CACHE_SYMBOL
+  ];
+}
+
+function writeGlobalBinaryCache(entry: CachedAgyBinaryEntry | undefined): void {
+  (globalThis as Record<symbol, CachedAgyBinaryEntry | undefined>)[GLOBAL_BINARY_CACHE_SYMBOL] =
+    entry;
+}
+
+function isDefaultBinaryCheckOptions(options: CheckAgyBinaryOptions): boolean {
+  return (
+    !options.spawnOverride &&
+    !options.statOverride &&
+    !options.whichOverride &&
+    !options.env &&
+    !options.homeDir &&
+    !options.platform
+  );
+}
 
 export function resetAgyBinaryCache(): void {
   cachedSuccess = undefined;
+  writeGlobalBinaryCache(undefined);
 }
 
 async function binaryCacheIdentity(
@@ -386,10 +414,33 @@ export function formatAgyInstallHint(platform: NodeJS.Platform = process.platfor
 }
 
 export async function checkAgyBinary(options: CheckAgyBinaryOptions = {}): Promise<AgyBinaryCheck> {
-  if (options.refresh) cachedSuccess = undefined;
+  const useGlobalCache = isDefaultBinaryCheckOptions(options);
+  if (options.refresh) {
+    cachedSuccess = undefined;
+    if (useGlobalCache) writeGlobalBinaryCache(undefined);
+  }
+  if (useGlobalCache && !options.refresh) {
+    if (inFlightDefaultCheck) return inFlightDefaultCheck;
+    const job = runCheckAgyBinary(options, true).finally(() => {
+      if (inFlightDefaultCheck === job) inFlightDefaultCheck = undefined;
+    });
+    inFlightDefaultCheck = job;
+    return job;
+  }
+  return runCheckAgyBinary(options, useGlobalCache);
+}
+
+async function runCheckAgyBinary(
+  options: CheckAgyBinaryOptions,
+  useGlobalCache: boolean,
+): Promise<AgyBinaryCheck> {
   const resolved = await resolveAgyBinary(options);
   const cacheIdentity = await binaryCacheIdentity(options, resolved);
-  if (cachedSuccess?.key === cacheIdentity.key) return cachedSuccess.result;
+  const activeCache = useGlobalCache ? (cachedSuccess ?? readGlobalBinaryCache()) : cachedSuccess;
+  if (activeCache?.key === cacheIdentity.key) {
+    cachedSuccess = activeCache;
+    return activeCache.result;
+  }
   if (resolved.candidates.length === 0) {
     return {
       ok: false,
@@ -441,7 +492,9 @@ export async function checkAgyBinary(options: CheckAgyBinaryOptions = {}): Promi
             ? "highest compatible prerelease; no stable candidate was available"
             : `highest compatible stable version among ${checks.length} candidate${checks.length === 1 ? "" : "s"}`,
     };
-    cachedSuccess = { key: cacheIdentity.key, result };
+    const entry = { key: cacheIdentity.key, result };
+    cachedSuccess = entry;
+    if (useGlobalCache) writeGlobalBinaryCache(entry);
     return result;
   }
 

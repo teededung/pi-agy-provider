@@ -195,6 +195,7 @@ import { findAgyArtifact, listAgyArtifacts } from "./lib/artifacts.ts";
 import {
   AgyAuthSignalTracker,
   resolveAgyIdleReleaseMs,
+  touchAgyAuthEpoch,
   watchAgyAuthSignals,
 } from "./lib/auth-watch.ts";
 import { fetchAgyUsage, prewarmAgyUsage } from "./lib/usage.ts";
@@ -2398,6 +2399,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
 
   let usagePrewarmController: AbortController | undefined;
+  let deferredStartupTimer: ReturnType<typeof setTimeout> | undefined;
+  let deferredSweepTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearDeferredSessionTimers = () => {
+    if (deferredStartupTimer) {
+      clearTimeout(deferredStartupTimer);
+      deferredStartupTimer = undefined;
+    }
+    if (deferredSweepTimer) {
+      clearTimeout(deferredSweepTimer);
+      deferredSweepTimer = undefined;
+    }
+  };
   const triggerUsagePrewarm = (
     ctx: ExtensionContext | undefined,
     options?: { staleMs?: number },
@@ -2615,6 +2628,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (event, ctx: ExtensionContext) => {
+    const isReload = (event as { reason?: string } | undefined)?.reason === "reload";
+    clearDeferredSessionTimers();
     activeSessionCtx = ctx;
     void authSignalTracker.syncBaseline();
     ensureAuthSignalWatcher();
@@ -2671,7 +2686,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     ensureSessionNamePolling();
     syncWrapperToolActivation(ctx.model?.provider);
     refreshToolModeStatus(ctx);
-    if (ctx.model?.provider === "antigravity") {
+    if (!isReload && ctx.model?.provider === "antigravity") {
       triggerUsagePrewarm(ctx);
     }
     selectedModelKey = ctx.model ? `${ctx.model.provider}:${ctx.model.id}` : undefined;
@@ -2724,7 +2739,13 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (previousConversationId && previousConversationId !== compatibleRestore?.conversationId) {
       detachConversationMetadata(previousConversationId);
     }
-    sweepStalePiToolsConversations();
+    if (!isReload) {
+      deferredSweepTimer = setTimeout(() => {
+        deferredSweepTimer = undefined;
+        sweepStalePiToolsConversations();
+      }, 1_500);
+      deferredSweepTimer.unref?.();
+    }
     if (compatibleRestore) {
       trackedConversationId = compatibleRestore.conversationId;
       await runAntigravity(
@@ -2753,7 +2774,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     lastRenderedLive = -1;
     lastRenderedArtifacts = -1;
     lastRenderedSubagents = -1;
-    updateAgyTasksWidget();
+    if (!isReload) {
+      updateAgyTasksWidget();
+    }
     renderAgyStatusWidget(true);
     if (ctx.hasUI) {
       installAgyFooter(ctx);
@@ -2765,7 +2788,20 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // model_select; non-agy sessions never touch agy at all.
     if (ctx.model?.provider === "antigravity") {
       await ensureBridgeRegistered(ctx.ui);
-      triggerBackgroundModelRefresh();
+      if (!isReload) {
+        triggerBackgroundModelRefresh();
+      }
+    }
+    if (isReload) {
+      deferredStartupTimer = setTimeout(() => {
+        deferredStartupTimer = undefined;
+        updateAgyTasksWidget();
+        if (activeSessionCtx?.model?.provider === "antigravity") {
+          triggerUsagePrewarm(activeSessionCtx);
+          triggerBackgroundModelRefresh();
+        }
+      }, 80);
+      deferredStartupTimer.unref?.();
     }
   });
 
@@ -2946,11 +2982,16 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     requestFooterRender?.();
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    const isReload = (event as { reason?: string } | undefined)?.reason === "reload";
+    clearDeferredSessionTimers();
     usagePrewarmController?.abort();
     usagePrewarmController = undefined;
     const initialConversationId = await captureActiveConversationId();
-    if (!initialConversationId || (await agyConversationExists(initialConversationId))) {
+    if (
+      !isReload &&
+      (!initialConversationId || (await agyConversationExists(initialConversationId)))
+    ) {
       await syncSessionNameToAgy().catch(() => {});
     }
     if (sessionNamePollTimer) clearInterval(sessionNamePollTimer);
@@ -2966,45 +3007,51 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // Group ids signalled at the top of shutdown; survivors get SIGKILL after
     // service.close has given SIGTERM its grace. Every target in this set was
     // verified by live ancestry or a current lsof hold moments earlier.
+    // On `/reload`, the Pi process and active conversation stay alive (and
+    // globalThis[Symbol.for("pi-agy.agy-children")] preserves orphan tracking
+    // across extension reloads), so skip process/task sweeps and avoid killing
+    // the user's running background tasks.
     const sweepTargets = new Set<number>();
-    // Signal every process-group-leading child of our tracked agy processes.
-    // agy >= 1.2.0 runs tasks in their own process groups, so killAllAgyTrees
-    // (which only reaches agy's own group) leaves them running; ancestry is
-    // proof of ownership here — no per-task attribution needed — while agy is
-    // still alive to be their parent.
-    try {
-      const leaders = await agyGroupLeadingDescendants([...getAgyChildrenRegistry().live]);
-      for (const pid of leaders) {
-        sweepTargets.add(pid);
-        signalAgyTree({ pid }, "SIGTERM");
-      }
-    } catch {
-      // Process scan failed; service.close and killAllAgyTrees still run.
-    }
-    // Orphans recorded at earlier recycles are proven descendants of agy
-    // processes this pi spawned — ours regardless of which conversation the
-    // service snapshot currently names (or whether a /agy reset cleared it).
-    // signalVerifiedAgyOrphans re-checks each record's identity first, so a
-    // stale record can never signal a reused pid or a stranger's group.
-    signalVerifiedAgyOrphans("SIGTERM");
-    // Stop any live agy background tasks so closing pi leaves nothing
-    // running silently. A task stop only ever signals proven log holders;
-    // recorded orphans were covered above, and advisory matches are never
-    // signalled.
-    try {
-      const snapshot = await runAntigravity(runtime, service.snapshot);
-      if (snapshot.conversationId) {
-        const tasks = await listAgyTasks(snapshot.conversationId, {
-          sessionCwd: tasksSessionCwd,
-        });
-        const live = tasks.filter((task) => task.pids.length > 0);
-        const stopped = await Promise.all(live.map((task) => stopAgyTask(task)));
-        for (const { pgids } of stopped) {
-          for (const pgid of pgids) sweepTargets.add(pgid);
+    if (!isReload) {
+      // Signal every process-group-leading child of our tracked agy processes.
+      // agy >= 1.2.0 runs tasks in their own process groups, so killAllAgyTrees
+      // (which only reaches agy's own group) leaves them running; ancestry is
+      // proof of ownership here — no per-task attribution needed — while agy is
+      // still alive to be their parent.
+      try {
+        const leaders = await agyGroupLeadingDescendants([...getAgyChildrenRegistry().live]);
+        for (const pid of leaders) {
+          sweepTargets.add(pid);
+          signalAgyTree({ pid }, "SIGTERM");
         }
+      } catch {
+        // Process scan failed; service.close and killAllAgyTrees still run.
       }
-    } catch {
-      // Runtime closed or scan failed; nothing to stop.
+      // Orphans recorded at earlier recycles are proven descendants of agy
+      // processes this pi spawned — ours regardless of which conversation the
+      // service snapshot currently names (or whether a /agy reset cleared it).
+      // signalVerifiedAgyOrphans re-checks each record's identity first, so a
+      // stale record can never signal a reused pid or a stranger's group.
+      signalVerifiedAgyOrphans("SIGTERM");
+      // Stop any live agy background tasks so closing pi leaves nothing
+      // running silently. A task stop only ever signals proven log holders;
+      // recorded orphans were covered above, and advisory matches are never
+      // signalled.
+      try {
+        const snapshot = await runAntigravity(runtime, service.snapshot);
+        if (snapshot.conversationId) {
+          const tasks = await listAgyTasks(snapshot.conversationId, {
+            sessionCwd: tasksSessionCwd,
+          });
+          const live = tasks.filter((task) => task.pids.length > 0);
+          const stopped = await Promise.all(live.map((task) => stopAgyTask(task)));
+          for (const { pgids } of stopped) {
+            for (const pgid of pgids) sweepTargets.add(pgid);
+          }
+        }
+      } catch {
+        // Runtime closed or scan failed; nothing to stop.
+      }
     }
     // Close the runtime: aborts any in-flight agy child process, then tear
     // down the Effect runtime.
@@ -3018,7 +3065,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     sessionSelectorRenameListeners.delete(onSessionSelectorRename);
     detachConversationMetadata(shutdownConversationId);
     await teardownBridge();
-    sweepStalePiToolsConversations();
+    if (!isReload) {
+      sweepStalePiToolsConversations();
+    }
     try {
       setAgyCompactingUi(false);
       tasksUi?.setStatus("antigravity", undefined);
@@ -3050,26 +3099,28 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     } catch {
       // Disposed gracefully
     }
-    // Escalate: any signalled group that still holds members ignored its
-    // SIGTERM — force it now. -pgid addresses the group, so a dead leader's
-    // pid can never be confused with a reused process. Recorded orphans go
-    // through signalVerifiedAgyOrphans again — identity is re-checked, never
-    // inherited from the earlier sweep.
-    try {
-      for (const pgid of await agyGroupSurvivors(sweepTargets)) {
-        try {
-          process.kill(-pgid, "SIGKILL");
-        } catch {
-          // Group already gone.
+    if (!isReload) {
+      // Escalate: any signalled group that still holds members ignored its
+      // SIGTERM — force it now. -pgid addresses the group, so a dead leader's
+      // pid can never be confused with a reused process. Recorded orphans go
+      // through signalVerifiedAgyOrphans again — identity is re-checked, never
+      // inherited from the earlier sweep.
+      try {
+        for (const pgid of await agyGroupSurvivors(sweepTargets)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // Group already gone.
+          }
         }
+      } catch {
+        // Escalation scan failed; killAllAgyTrees still runs.
       }
-    } catch {
-      // Escalation scan failed; killAllAgyTrees still runs.
+      signalVerifiedAgyOrphans("SIGKILL");
+      // Sweep any remaining tracked agy process trees (including earlier turns
+      // that finished logically while grandchildren held stdio open).
+      killAllAgyTrees();
     }
-    signalVerifiedAgyOrphans("SIGKILL");
-    // Sweep any remaining tracked agy process trees (including earlier turns
-    // that finished logically while grandchildren held stdio open).
-    killAllAgyTrees();
     // Storage invariant: if `<cid>.db` was already deleted from disk before warm
     // `agy acp` exited, `agy acp`'s SIGTERM handler can flush an orphan summary
     // row into `conversation_summaries.db`. Purge any orphan index entry once the
@@ -3830,6 +3881,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     setAgyArtifactsWidget(0);
     renderAgyStatusWidget(true);
     appendConversationReset(ctx);
+    touchAgyAuthEpoch();
     await authSignalTracker.syncBaseline();
   }
 
@@ -3983,10 +4035,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         currentCache = { fetchedAt: Date.now(), source: "live", models: discovered };
         registerAntigravityProvider(discovered);
         lines.push(`models: ${discovered.length} (live)`);
-        const missing = FALLBACK_MODELS.filter((f) => !discovered.some((d) => d.id === f.id));
+        const optionalLegacyFallbackIds = new Set(["gemini-4-argon", "gemini-3.8-flash"]);
+        const hasModernGemini4 = discovered.some((d) =>
+          /^gemini-4-(?:neon|carbon|hydrogen)$/i.test(d.id),
+        );
+        const missing = FALLBACK_MODELS.filter(
+          (f) =>
+            !discovered.some((d) => d.id === f.id) &&
+            !(hasModernGemini4 && optionalLegacyFallbackIds.has(f.id)),
+        );
         if (missing.length > 0) {
-          const hint = missing.some((m) => /argon/i.test(m.id))
-            ? " (Gemini models may need GEMINI_API_KEY sign-in; fixed in agy 1.4.3)"
+          const hasAnyGemini = discovered.some((d) => /^gemini-/i.test(d.id));
+          const hint = !hasAnyGemini
+            ? " (Gemini models may need OAuth or GEMINI_API_KEY sign-in)"
             : "";
           lines.push(`models: WARN not in live list: ${missing.map((m) => m.id).join(", ")}${hint}`);
         }

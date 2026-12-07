@@ -17,26 +17,50 @@ import {
   AgyAuthSignalTracker,
   defaultAgyAuthSignalPaths,
   statAgyAuthSignals,
+  touchAgyAuthEpoch,
 } from "../lib/auth-watch.ts";
 import { newTurnOutcome } from "../lib/reducer.ts";
 import { AntigravityRuntime, createAntigravityRuntime } from "../src/runtime.ts";
 
-test("defaultAgyAuthSignalPaths resolves macOS, Windows, and Linux app_storage locations", () => {
+test("defaultAgyAuthSignalPaths resolves macOS, Windows, and Linux app_storage, credential-user-scope, and auth-epoch locations", async () => {
   const mac = defaultAgyAuthSignalPaths("/Users/alice", "darwin", {});
   assert.ok(
     mac.includes("/Users/alice/Library/Application Support/Antigravity/app_storage.json"),
   );
+  assert.ok(
+    mac.includes("/Users/alice/Library/Application Support/Antigravity/credential-user-scope"),
+  );
   assert.ok(mac.includes("/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token"));
+  assert.ok(mac.includes("/Users/alice/.gemini/antigravity-cli/credential-user-scope"));
+  assert.ok(mac.includes("/Users/alice/.gemini/antigravity-cli/cache/acp-auth-state.json"));
+  assert.ok(mac.includes("/Users/alice/.pi/agent/antigravity/auth-epoch"));
 
   const win = defaultAgyAuthSignalPaths("C:\\Users\\alice", "win32", {
     APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+    PI_CODING_AGENT_DIR: "C:\\Users\\alice\\.custom-pi",
   });
   assert.ok(win.some((p) => p.includes("Antigravity") && p.endsWith("app_storage.json")));
+  assert.ok(win.some((p) => p.includes("Antigravity") && p.endsWith("credential-user-scope")));
+  assert.ok(win.includes("C:\\Users\\alice\\.custom-pi\\antigravity\\auth-epoch"));
 
   const linux = defaultAgyAuthSignalPaths("/home/alice", "linux", {
     XDG_CONFIG_HOME: "/home/alice/.xdg",
   });
   assert.ok(linux.includes("/home/alice/.xdg/Antigravity/app_storage.json"));
+  assert.ok(linux.includes("/home/alice/.xdg/Antigravity/credential-user-scope"));
+
+  // touchAgyAuthEpoch notifies sibling Pi processes via zero-secret timestamp marker
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-epoch-"));
+  try {
+    const epochFile = path.join(dir, "antigravity", "auth-epoch");
+    const tracker = new AgyAuthSignalTracker([epochFile]);
+    await tracker.syncBaseline();
+    assert.equal(await tracker.detectExternalChange(), false);
+    touchAgyAuthEpoch(dir);
+    assert.equal(await tracker.detectExternalChange(), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("AgyAuthSignalTracker detects external stat changes without reading file contents (even mode 0o000)", async () => {

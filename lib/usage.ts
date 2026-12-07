@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import {
   closeSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   renameSync,
@@ -17,6 +18,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
@@ -55,8 +57,14 @@ export interface AgyUsageGroup {
 }
 
 export interface AgyUsageReport {
+  accountEmail?: string;
+  accountEmailChecked?: boolean;
   description?: string;
   groups: AgyUsageGroup[];
+}
+
+export function usageReportHasEmailState(report: AgyUsageReport): boolean {
+  return Boolean(report.accountEmail || report.accountEmailChecked);
 }
 
 export interface FetchAgyUsageOptions {
@@ -267,7 +275,7 @@ function formatBucket(bucket: AgyUsageBucket, now: Date): string {
 
 /** Multi-line report in the same layout as pi-usage `/usage`. */
 export function formatAgyUsageReport(report: AgyUsageReport, now: Date = new Date()): string {
-  return report.groups
+  const body = report.groups
     .map((group) => {
       const buckets = sortUsageBuckets(group.buckets);
       const lines = [group.name];
@@ -278,18 +286,48 @@ export function formatAgyUsageReport(report: AgyUsageReport, now: Date = new Dat
       return lines.join("\n");
     })
     .join("\n\n");
+  return report.accountEmail ? `Account: ${report.accountEmail}\n\n${body}` : body;
+}
+
+const AGY_LOG_AUTH_EMAIL_RE =
+  /\b(?:applyAuthResult:\s*email=|OAuth:\s*authenticated successfully as\s+)([^\s,;]+)/g;
+
+/**
+ * Extract the authenticated account email written by the official `agy` CLI
+ * into its `--log-file` output (without reading any OAuth credential files).
+ */
+export function parseAgyAuthEmailFromLog(logText: string): string | undefined {
+  if (!logText) return undefined;
+  let matched: string | undefined;
+  for (const match of logText.matchAll(AGY_LOG_AUTH_EMAIL_RE)) {
+    const candidate = match[1]?.trim();
+    if (candidate && candidate.includes("@")) {
+      matched = candidate;
+    }
+  }
+  return matched;
 }
 
 export function buildAgyUsageArgs(
   timeoutMs = USAGE_TIMEOUT_MS,
   useSubcommand = false,
+  logFile?: string,
 ): string[] {
+  const globalPrefix = logFile ? ["--log-file", logFile] : [];
   if (useSubcommand) {
-    return ["usage", "--json"];
+    return [...globalPrefix, "usage", "--json"];
   }
   const timeout = Math.max(1, Math.ceil(timeoutMs / 1000));
   // Legacy fallback for agy < 1.5.22: slash expansion in print mode.
-  return ["--print", "/usage", "--output-format", "json", "--print-timeout", `${timeout}s`];
+  return [
+    ...globalPrefix,
+    "--print",
+    "/usage",
+    "--output-format",
+    "json",
+    "--print-timeout",
+    `${timeout}s`,
+  ];
 }
 
 function defaultExec(
@@ -402,7 +440,12 @@ export function readCachedAgyUsage(cachePath: string = usageCacheFile()): Cached
     if (groups.length === 0) return undefined;
     return {
       fetchedAt,
-      report: { description: asString(reportRec.description), groups },
+      report: {
+        accountEmail: asString(reportRec.accountEmail),
+        ...(reportRec.accountEmailChecked === true ? { accountEmailChecked: true } : {}),
+        description: asString(reportRec.description),
+        groups,
+      },
     };
   } catch {
     return undefined;
@@ -463,30 +506,57 @@ function runRawAgyUsageFetch(
     }
     const timeoutMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
     const run = options.execFileOverride ?? defaultExec;
-    const report = await new Promise<AgyUsageReport>((resolve, reject) => {
-      run(
-        binary,
-        buildAgyUsageArgs(timeoutMs, useSubcommand),
-        { timeout: timeoutMs, signal, encoding: "utf8", maxBuffer: 1024 * 1024 },
-        (error, stdout, stderr) => {
-          if (error) {
-            if (signal.aborted || error.name === "AbortError") {
-              reject(makeAbortError(error.message));
+    let logDir: string | undefined;
+    let logFile: string | undefined;
+    try {
+      logDir = mkdtempSync(path.join(tmpdir(), "pi-agy-usage-"));
+      logFile = path.join(logDir, "agy.log");
+    } catch {
+      // Best-effort temp log dir; fall back to fetching quota without account email.
+    }
+    try {
+      const report = await new Promise<AgyUsageReport>((resolve, reject) => {
+        run(
+          binary,
+          buildAgyUsageArgs(timeoutMs, useSubcommand, logFile),
+          { timeout: timeoutMs, signal, encoding: "utf8", maxBuffer: 1024 * 1024 },
+          (error, stdout, stderr) => {
+            if (error) {
+              if (signal.aborted || error.name === "AbortError") {
+                reject(makeAbortError(error.message));
+                return;
+              }
+              reject(new Error(stderr.trim() || error.message));
               return;
             }
-            reject(new Error(stderr.trim() || error.message));
-            return;
-          }
-          try {
-            resolve(parseAgyUsageJson(stdout));
-          } catch (parseError) {
-            reject(parseError);
-          }
-        },
-      );
-    });
-    if (cachePath) writeCachedAgyUsage(report, Date.now(), cachePath);
-    return report;
+            try {
+              resolve(parseAgyUsageJson(stdout));
+            } catch (parseError) {
+              reject(parseError);
+            }
+          },
+        );
+      });
+      if (logFile) {
+        report.accountEmailChecked = true;
+        try {
+          const email = parseAgyAuthEmailFromLog(readFileSync(logFile, "utf8"));
+          if (email) report.accountEmail = email;
+        } catch {
+          // Best-effort email extraction; quota report remains valid without it.
+        }
+      }
+      if (cachePath) writeCachedAgyUsage(report, Date.now(), cachePath);
+      return report;
+    } finally {
+      if (logDir) {
+        try {
+          rmSync(logDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort temp log cleanup.
+        }
+      }
+    }
   })();
 }
 
@@ -593,7 +663,9 @@ export async function prewarmAgyUsage(options: PrewarmAgyUsageOptions = {}): Pro
   if (!cachePath) return false;
 
   const cached = readCachedAgyUsage(cachePath);
-  if (cached && now - cached.fetchedAt < staleMs) return false;
+  if (cached && usageReportHasEmailState(cached.report) && now - cached.fetchedAt < staleMs) {
+    return false;
+  }
 
   const lockPath = `${cachePath}.lock`;
   if (!tryAcquirePrewarmLock(lockPath, now)) return false;
