@@ -74,6 +74,8 @@ export type AgyRecycleCause =
   | "session-tree"
   | "restore"
   | "reset"
+  | "idle"
+  | "auth-change"
   | "background-task"
   | "unspecified";
 
@@ -126,6 +128,10 @@ export interface AgyTurnExecutor {
     cwd?: string;
     signal?: AbortSignal;
   }): Promise<{ methodId: string; methodName?: string; authMethods: AcpAuthMethod[] }>;
+  logout?(options?: {
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<{ alreadyLoggedOut: boolean }>;
   forkSession?(options: {
     conversationId: string;
     cwd: string;
@@ -182,7 +188,7 @@ type DriverChild = ChildProcess & {
 const STDERR_LIMIT = 8_192;
 const STDOUT_LINE_LIMIT = 8 * 1024 * 1024;
 const LIFECYCLE_LIMIT = 24;
-const GRACEFUL_CLOSE_MS = 250;
+const IDLE_CLOSE_MS = 150;
 const TERM_CLOSE_MS = 500;
 /**
  * A parked turn keeps polling for a short while before it is ended: the
@@ -439,9 +445,10 @@ export class AgyDriverSession implements AgyTurnExecutor {
     } catch {
       // Already closed.
     }
-    if (await this.#waitUntilChildChanges(child, GRACEFUL_CLOSE_MS)) return;
+    // `agy --print --input-format stream-json` ignores EOF on stdin while idle,
+    // so send SIGTERM immediately alongside stdin EOF instead of stalling 250ms.
     signalAgyTree(child, "SIGTERM");
-    if (await this.#waitUntilChildChanges(child, TERM_CLOSE_MS)) return;
+    if (await this.#waitUntilChildChanges(child, IDLE_CLOSE_MS)) return;
     this.#detachChild(child, "dead");
     killAgyTree(child);
   }
@@ -1610,7 +1617,18 @@ export class SwitchableAgyTurnExecutor implements AgyTurnExecutor {
   }
 
   snapshot(): AgyExecutorSnapshot {
-    return this.#current.snapshot();
+    const current = this.#current.snapshot();
+    if (current.state === "idle" && this.#orchestratorDelegate) {
+      const delegate = this.#orchestratorDelegate.snapshot();
+      if (delegate.state !== "idle" && delegate.state !== "dead") {
+        return {
+          ...current,
+          state: delegate.state,
+          ...(current.pid === undefined && delegate.pid !== undefined ? { pid: delegate.pid } : {}),
+        };
+      }
+    }
+    return current;
   }
 
   async close(reason: AgyExecutorCloseReason, cause?: AgyRecycleCause): Promise<void> {
@@ -1623,15 +1641,47 @@ export class SwitchableAgyTurnExecutor implements AgyTurnExecutor {
     }
   }
 
-  authenticate(options?: {
+  async #withTempAcpExecutor<T>(
+    capabilityLabel: string,
+    op: (temp: AgyTurnExecutor) => Promise<T> | undefined,
+  ): Promise<T> {
+    const temp = this.#createExecutor("acp");
+    try {
+      const task = op(temp);
+      if (!task) {
+        throw new Error(`Driver mode "${this.#mode}" does not support ACP ${capabilityLabel}.`);
+      }
+      const res = await task;
+      await this.close("recycle", "auth-change");
+      return res;
+    } finally {
+      await temp.close("shutdown");
+    }
+  }
+
+  async authenticate(options?: {
     methodId?: string;
     cwd?: string;
     signal?: AbortSignal;
   }): Promise<{ methodId: string; methodName?: string; authMethods: AcpAuthMethod[] }> {
-    if (!this.#current.authenticate) {
-      throw new Error(`Driver mode "${this.#mode}" does not support ACP authentication.`);
+    if (this.#current.authenticate) {
+      const res = await this.#current.authenticate(options);
+      await this.#orchestratorDelegate?.close("recycle", "auth-change");
+      return res;
     }
-    return this.#current.authenticate(options);
+    return this.#withTempAcpExecutor("authentication", (temp) => temp.authenticate?.(options));
+  }
+
+  async logout(options?: {
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<{ alreadyLoggedOut: boolean }> {
+    if (this.#current.logout) {
+      const res = await this.#current.logout(options);
+      await this.#orchestratorDelegate?.close("recycle", "auth-change");
+      return res;
+    }
+    return this.#withTempAcpExecutor("logout", (temp) => temp.logout?.(options));
   }
 
   async forkSession(options: {

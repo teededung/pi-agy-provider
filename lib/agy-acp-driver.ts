@@ -104,6 +104,8 @@ const PROCESS_RECYCLE_CAUSES = new Set<AgyRecycleCause>([
   "agent",
   "bridge-catalog",
   "mcp-directory",
+  "idle",
+  "auth-change",
   "background-task",
 ]);
 
@@ -286,6 +288,39 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     }
     const res = await this.#client!.authenticate(options?.methodId, options?.signal);
     this.#openSessions.clear();
+    this.#discoveredModels = undefined;
+    this.#lastQuota = undefined;
+    return res;
+  }
+
+  async logout(options?: {
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<{ alreadyLoggedOut: boolean }> {
+    if (this.#shutdown) {
+      throw new AgySpawnError("agy ACP driver is shut down.", "");
+    }
+    const binaryInfo = await checkAgyBinary();
+    if (!binaryInfo.ok) {
+      throw new AgyCompatibilityError(binaryInfo);
+    }
+    const sem = valid(binaryInfo.version);
+    if (!binaryInfo.development && (!sem || !gte(sem, MIN_ACP_AGY_VERSION))) {
+      throw new AgySpawnError(
+        `agy ${binaryInfo.version ?? "unknown"} does not support ACP logout.`,
+        "",
+      );
+    }
+    if (!this.#child || !this.#client) {
+      this.#spawnProcess({
+        binary: binaryInfo.binary,
+        binaryVersion: binaryInfo.version,
+        binaryRevision: binaryInfo.revision,
+        cwd: options?.cwd ?? process.cwd(),
+      });
+    }
+    const res = await this.#client!.logout(options?.signal);
+    await this.close("recycle", "auth-change");
     return res;
   }
 
@@ -330,6 +365,10 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
 
     const effectiveCause = cause ?? "unspecified";
     this.#log(`close:${reason}${cause ? `:${cause}` : ""}`);
+    if (effectiveCause === "auth-change") {
+      this.#discoveredModels = undefined;
+      this.#lastQuota = undefined;
+    }
 
     // Session-only transitions (model switch, /agy-reset, session restore) do NOT
     // require killing the warm `agy acp` process when idle!

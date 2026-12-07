@@ -139,8 +139,17 @@ export function computeStallRetryBackoffMs(baseMs: number, retry: number): numbe
 
 export function isMissingConversationFailure(value: unknown): boolean {
   // agy 1.5.15+ returns standard JSON-RPC -32002 (Resource Not Found) on missing ACP sessions.
-  if (value instanceof AgyAcpRpcError && value.code === -32002) {
-    return true;
+  if (value instanceof AgyAcpRpcError) {
+    if (value.code === -32002) return true;
+    if (
+      (value.method === "session/load" || value.method === "session/resume") &&
+      !value.isAuthRequired &&
+      /permission\s*denied|forbidden|cannot\s+(?:load|resume)|failed\s+to\s+(?:read|load|resume)|not\s+found|does\s+not\s+exist/i.test(
+        value.message,
+      )
+    ) {
+      return true;
+    }
   }
   const text =
     value instanceof AgySpawnError
@@ -148,7 +157,7 @@ export function isMissingConversationFailure(value: unknown): boolean {
       : value instanceof Error
         ? value.message
         : String(value);
-  return /(?:conversation|session).{0,80}(?:not found|does not exist|missing|failed to (?:read|load|resume))|(?:not found|missing|failed to (?:read|load|resume)).{0,80}(?:conversation|session)/i.test(
+  return /(?:conversation|session).{0,80}(?:not found|does not exist|missing|permission denied|failed to (?:read|load|resume))|(?:not found|missing|permission denied|failed to (?:read|load|resume)).{0,80}(?:conversation|session)/i.test(
     text,
   );
 }
@@ -243,6 +252,13 @@ export interface AntigravityRuntimeShape {
     readonly args: JsonObject;
   }) => boolean;
   readonly reset: Effect.Effect<void, AntigravityRuntimeClosedError>;
+  /**
+   * Recycle an idle warm child process without dropping `conversationId`.
+   * Returns `false` when shut down, a turn is active, or the executor is already idle.
+   */
+  readonly recycleIdle: (
+    cause?: "idle" | "auth-change",
+  ) => Effect.Effect<boolean, AntigravityRuntimeClosedError>;
   readonly snapshot: Effect.Effect<AntigravityStateSnapshot, AntigravityRuntimeClosedError>;
   readonly switchDriverMode: (
     mode: AgyDriverMode,
@@ -255,6 +271,10 @@ export interface AntigravityRuntimeShape {
     { methodId: string; methodName?: string; authMethods: AcpAuthMethod[] },
     AntigravityRuntimeError
   >;
+  readonly logout: (options?: {
+    readonly cwd?: string;
+    readonly signal?: AbortSignal;
+  }) => Effect.Effect<{ alreadyLoggedOut: boolean }, AntigravityRuntimeError>;
   readonly forkSession: (options: {
     readonly conversationId: string;
     readonly cwd?: string;
@@ -902,6 +922,19 @@ const makeRuntime = (
         ),
       ),
 
+      recycleIdle: (cause = "idle") =>
+        ensureOpen.pipe(
+          Effect.andThen(
+            Effect.promise(async () => {
+              if (closed || active) return false;
+              const snap = executor.snapshot();
+              if (snap.state === "idle") return false;
+              await executor.close("recycle", cause);
+              return true;
+            }),
+          ),
+        ),
+
       snapshot: Effect.suspend(() =>
         ensureOpen.pipe(
           Effect.map(() => ({
@@ -943,6 +976,33 @@ const makeRuntime = (
                 }
                 return await executor.authenticate({
                   methodId: options?.methodId,
+                  cwd: options?.cwd ?? cwd,
+                  signal: options?.signal,
+                });
+              },
+              catch: (cause) =>
+                cause instanceof AgySpawnError
+                  ? new AntigravitySpawnError({ message: cause.message, stderr: cause.stderr })
+                  : new AntigravitySpawnError({
+                      message: cause instanceof Error ? cause.message : String(cause),
+                      stderr: "",
+                    }),
+            }),
+          ),
+        ),
+
+      logout: (options) =>
+        ensureOpen.pipe(
+          Effect.andThen(
+            Effect.tryPromise({
+              try: async () => {
+                if (!executor.logout) {
+                  throw new AgySpawnError(
+                    "Active Antigravity driver does not support ACP logout.",
+                    "",
+                  );
+                }
+                return await executor.logout({
                   cwd: options?.cwd ?? cwd,
                   signal: options?.signal,
                 });

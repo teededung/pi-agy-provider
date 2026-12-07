@@ -336,6 +336,180 @@ export function resolveAgyBranchContextTokens(branch: readonly unknown[]): numbe
   return resolveBranchContextFootprint(branch).agyTokens;
 }
 
+export interface FooterContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+export interface FooterContextMemoReadInput {
+  sessionId: string;
+  leafId: string;
+  entryCount?: number;
+  getBranch: () => readonly unknown[];
+  getEntries?: () => readonly unknown[];
+  model?: {
+    provider?: string;
+    id?: string;
+    contextWindow?: number;
+  };
+  observedAgyContextTokens?: number;
+  getContextUsage?: () => FooterContextUsage | undefined;
+}
+
+export interface FooterContextMemoResult {
+  snapshot: SessionUsageSnapshot;
+  footprint: BranchContextFootprint;
+  contextUsage?: FooterContextUsage;
+}
+
+function isMetadataOnlyTailAdvance(
+  entries: readonly unknown[],
+  prevCount: number,
+  prevLeafId: string,
+  nextLeafId: string,
+): boolean {
+  if (!prevLeafId || !nextLeafId || entries.length <= prevCount) return false;
+  let expectedParent = prevLeafId;
+  for (let i = prevCount; i < entries.length; i += 1) {
+    const item = entries[i] as {
+      id?: string;
+      parentId?: string | null;
+      type?: string;
+    } | null;
+    if (!item || typeof item !== "object") return false;
+    if (item.type !== "model_change" && item.type !== "thinking_level_change") {
+      return false;
+    }
+    if (item.parentId !== undefined && item.parentId !== expectedParent) {
+      return false;
+    }
+    if (typeof item.id === "string" && item.id) {
+      expectedParent = item.id;
+    }
+  }
+  return expectedParent === nextLeafId;
+}
+
+/**
+ * Memoizes transcript usage totals, Antigravity branch context footprint, and
+ * Pi's `getContextUsage()` across TUI render frames and `/model` switches.
+ */
+export function createFooterContextMemo() {
+  let cachedSessionId = "";
+  let cachedLeafId = "";
+  let cachedEntryCount = -1;
+  let transcriptRevision = 0;
+  let cachedSnapshot: SessionUsageSnapshot = {
+    usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+  };
+  let cachedFootprint: BranchContextFootprint = {};
+  let cachedContextKey = "";
+  let cachedContextUsage: FooterContextUsage | undefined;
+
+  return {
+    invalidate(): void {
+      cachedSessionId = "";
+      cachedLeafId = "";
+      cachedEntryCount = -1;
+      cachedContextKey = "";
+      cachedContextUsage = undefined;
+    },
+    /** Return cached or freshly computed Pi context tokens without walking transcripts repeatedly. */
+    readContextTokens(input: Omit<FooterContextMemoReadInput, "model"> & {
+      model?: { provider?: string; id?: string; contextWindow?: number };
+    }): number | undefined {
+      const res = this.read({
+        ...input,
+        // Force standard context estimation when querying cross-provider compaction warnings
+        model:
+          input.model?.provider === "antigravity"
+            ? { provider: "__pi_estimate__", id: input.model.id, contextWindow: input.model.contextWindow }
+            : input.model,
+      });
+      const tok = res.contextUsage?.tokens;
+      return typeof tok === "number" && Number.isFinite(tok) ? tok : undefined;
+    },
+    read(input: FooterContextMemoReadInput): FooterContextMemoResult {
+      const { sessionId, leafId } = input;
+      const fastCount = input.entryCount;
+
+      const exactTranscriptHit =
+        sessionId === cachedSessionId &&
+        leafId === cachedLeafId &&
+        fastCount !== undefined &&
+        fastCount === cachedEntryCount;
+
+      if (!exactTranscriptHit) {
+        let metadataOnlyAdvance = false;
+        let entries: readonly unknown[] | undefined;
+        if (
+          sessionId === cachedSessionId &&
+          cachedEntryCount >= 0 &&
+          fastCount !== undefined &&
+          fastCount > cachedEntryCount &&
+          input.getEntries
+        ) {
+          entries = input.getEntries();
+          if (
+            entries.length === fastCount &&
+            isMetadataOnlyTailAdvance(entries, cachedEntryCount, cachedLeafId, leafId)
+          ) {
+            metadataOnlyAdvance = true;
+            cachedLeafId = leafId;
+            cachedEntryCount = fastCount;
+          }
+        }
+
+        if (!metadataOnlyAdvance) {
+          const branch = input.getBranch();
+          const resolvedEntries = entries ?? (input.getEntries ? input.getEntries() : branch);
+          const resolvedCount = fastCount ?? resolvedEntries.length;
+          if (
+            sessionId !== cachedSessionId ||
+            leafId !== cachedLeafId ||
+            resolvedCount !== cachedEntryCount
+          ) {
+            cachedSessionId = sessionId;
+            cachedLeafId = leafId;
+            cachedEntryCount = resolvedCount;
+            transcriptRevision += 1;
+            cachedSnapshot = computeSessionUsageSnapshot(resolvedEntries);
+            cachedFootprint = resolveBranchContextFootprint(branch);
+          }
+        }
+      }
+
+      const isAgy = input.model?.provider === "antigravity";
+      const needsCompactedEstimate =
+        isAgy &&
+        input.observedAgyContextTokens === undefined &&
+        cachedFootprint.agyTokens === undefined &&
+        cachedFootprint.awaitingPostCompactionTurn === true;
+
+      if (isAgy && !needsCompactedEstimate) {
+        return {
+          snapshot: cachedSnapshot,
+          footprint: cachedFootprint,
+          contextUsage: undefined,
+        };
+      }
+
+      const nextContextKey = `${transcriptRevision}:${input.model?.provider ?? ""}:${input.model?.id ?? ""}:${input.model?.contextWindow ?? 0}:${needsCompactedEstimate ? "1" : "0"}`;
+      if (nextContextKey !== cachedContextKey) {
+        cachedContextKey = nextContextKey;
+        cachedContextUsage = input.getContextUsage?.();
+      }
+
+      return {
+        snapshot: cachedSnapshot,
+        footprint: cachedFootprint,
+        contextUsage: cachedContextUsage,
+      };
+    },
+  };
+}
+
 export interface SessionUsageSnapshot {
   usageTotals: FooterUsageTotals;
   latestCacheHitRate?: number;

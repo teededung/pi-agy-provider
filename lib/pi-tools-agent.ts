@@ -68,6 +68,7 @@ export function createPiToolsAgent(
   const name = `pi-tools-${process.pid}-${randomUUID()}`;
   const directory = path.join(agentRoot, name);
   let prepared = false;
+  let preparedSignature: string | undefined;
 
   return {
     name,
@@ -76,7 +77,11 @@ export function createPiToolsAgent(
       bridge: PiToolsAgentBridge,
       options?: { includeUpdateSteps?: boolean },
     ): Promise<void> {
+      const includeUpdateSteps = Boolean(options?.includeUpdateSteps);
+      const nextSignature = `${bridge.serverName}\0${bridge.url}\0${bridge.token}\0${includeUpdateSteps ? "1" : "0"}`;
+      if (prepared && preparedSignature === nextSignature) return;
       prepared = false;
+      preparedSignature = undefined;
       const definition = {
         name,
         description: PI_TOOLS_AGENT_DESCRIPTION,
@@ -108,13 +113,16 @@ ${piToolsAgentPrompt(bridge.serverName)}
         { mode: 0o600 },
       );
       prepared = true;
+      preparedSignature = nextSignature;
     },
     async remove(): Promise<void> {
       prepared = false;
+      preparedSignature = undefined;
       await rm(directory, { recursive: true, force: true });
     },
     removeSync(): void {
       prepared = false;
+      preparedSignature = undefined;
       try {
         rmSync(directory, { recursive: true, force: true });
       } catch {

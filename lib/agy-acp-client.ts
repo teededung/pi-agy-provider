@@ -69,6 +69,9 @@ export interface AcpInitializeResponse {
   agentInfo?: { name?: string; version?: string };
   authMethods?: AcpAuthMethod[];
   agentCapabilities?: {
+    auth?: {
+      logout?: Record<string, unknown> | null;
+    };
     loadSession?: boolean;
     load_session?: boolean;
     promptCapabilities?: {
@@ -204,6 +207,7 @@ export class AgyAcpTimeoutError extends Error {
 }
 
 export class AgyAcpRpcError extends Error {
+  readonly method: string;
   readonly code: number;
   readonly data?: unknown;
   readonly isAuthRequired: boolean;
@@ -220,6 +224,7 @@ export class AgyAcpRpcError extends Error {
         : "";
     super(`ACP ${method} error (${code}): ${fullMessage}${suffix}`);
     this.name = "AgyAcpRpcError";
+    this.method = method;
     this.code = code;
     this.data = data;
     this.isAuthRequired = isAuthRequired;
@@ -1581,6 +1586,31 @@ export class AgyAcpClient {
       ...(matched?.name ? { methodName: matched.name } : {}),
       authMethods,
     };
+  }
+
+  supportsLogout(): boolean {
+    return this.#initResult?.agentCapabilities?.auth?.logout != null;
+  }
+
+  async logout(signal?: AbortSignal): Promise<{ alreadyLoggedOut: boolean }> {
+    await this.initialize(signal);
+    if (!this.supportsLogout()) {
+      throw new Error("Active agy version does not advertise ACP logout capability.");
+    }
+    try {
+      await this.request("logout", {}, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS, signal });
+      return { alreadyLoggedOut: false };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        /not\s+(?:logged\s+in|authenticated|signed\s+in)|no\s+active\s+(?:session|account|login)|already\s+logged\s+out/i.test(
+          msg,
+        )
+      ) {
+        return { alreadyLoggedOut: true };
+      }
+      throw error;
+    }
   }
 
   async newSession(

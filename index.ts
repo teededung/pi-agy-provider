@@ -141,14 +141,12 @@ import {
   type AgyStallMarker,
 } from "./lib/agy-compaction.ts";
 import {
-  computeSessionUsageSnapshot,
+  createFooterContextMemo,
   readAgyFooterMode,
   renderFooterLines,
   resolveAgyFooterModeCommand,
   resolveBranchContextFootprint,
   type AgyFooterMode,
-  type BranchContextFootprint,
-  type SessionUsageSnapshot,
 } from "./lib/footer.ts";
 import {
   AGY_CONVERSATION_STATE_ENTRY,
@@ -194,6 +192,11 @@ import {
   type AgySubagentEntry,
 } from "./lib/subagents.ts";
 import { findAgyArtifact, listAgyArtifacts } from "./lib/artifacts.ts";
+import {
+  AgyAuthSignalTracker,
+  resolveAgyIdleReleaseMs,
+  watchAgyAuthSignals,
+} from "./lib/auth-watch.ts";
 import { fetchAgyUsage, prewarmAgyUsage } from "./lib/usage.ts";
 import {
   buildAgyRelayedInstructions,
@@ -917,24 +920,21 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     });
   }
 
+  const footerContextMemo = createFooterContextMemo();
+
   function installAgyFooter(ctx: ExtensionContext): void {
     if (getFooterMode() === "off") return;
     probeCtx(() => {
       if (!ctx.hasUI || typeof ctx.ui.setFooter !== "function") return;
-      let cachedKey = "";
-      let cachedSnapshot: SessionUsageSnapshot = {
-        usageTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
-      };
-      let cachedFootprint: BranchContextFootprint = {};
 
       ctx.ui.setFooter((tui, theme, footerData) => {
         agyFooterInstalled = true;
         requestFooterRender = () => tui.requestRender();
         invalidateFooter = () => {
-          cachedKey = "";
+          footerContextMemo.invalidate();
         };
         const unsubBranch = footerData.onBranchChange(() => {
-          cachedKey = "";
+          footerContextMemo.invalidate();
           tui.requestRender();
         });
         return {
@@ -945,7 +945,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             if (invalidateFooter) invalidateFooter = undefined;
           },
           invalidate() {
-            cachedKey = "";
+            footerContextMemo.invalidate();
           },
           render(width: number): string[] {
             const state = probeCtx(() => {
@@ -960,35 +960,29 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
                 getSessionName?(): string | undefined;
               };
               const model = liveCtx.model ?? ctx.model;
-              const sessionId = sm.getSessionId();
-              const leafId = sm.getLeafId?.() ?? "";
-              const branch = sm.getBranch();
-              const entries = sm.getEntries?.() ?? branch;
-              const entryCount = sm.getEntryCount?.() ?? entries.length;
-              const key = `${sessionId}:${leafId}:${entryCount}:${model?.provider ?? ""}:${model?.id ?? ""}`;
-              if (key !== cachedKey) {
-                cachedKey = key;
-                cachedSnapshot = computeSessionUsageSnapshot(entries);
-                cachedFootprint = resolveBranchContextFootprint(branch);
-              }
-              const needsCompactedEstimate =
-                model?.provider === "antigravity" &&
-                observedContextTokens === undefined &&
-                cachedFootprint.agyTokens === undefined &&
-                cachedFootprint.awaitingPostCompactionTurn === true;
+              const memoized = footerContextMemo.read({
+                sessionId: sm.getSessionId(),
+                leafId: sm.getLeafId?.() ?? "",
+                entryCount: sm.getEntryCount?.(),
+                getBranch: () => sm.getBranch(),
+                getEntries: sm.getEntries ? () => sm.getEntries!() : undefined,
+                model,
+                observedAgyContextTokens: observedContextTokens,
+                getContextUsage: () => liveCtx.getContextUsage?.(),
+              });
               return {
                 cwd: sm.getCwd?.() ?? liveCtx.cwd,
                 sessionName: sm.getSessionName?.()?.trim(),
                 model,
                 thinkingLevel: pi.getThinkingLevel?.() ?? "off",
-                contextUsage:
-                  model?.provider === "antigravity" && !needsCompactedEstimate
-                    ? undefined
-                    : liveCtx.getContextUsage?.(),
+                snapshot: memoized.snapshot,
+                footprint: memoized.footprint,
+                contextUsage: memoized.contextUsage,
               };
             });
             if (state.stale) return [];
-            const { cwd, sessionName, model, thinkingLevel, contextUsage } = state.value;
+            const { cwd, sessionName, model, thinkingLevel, snapshot, footprint, contextUsage } =
+              state.value;
             const postCompactionEstimatedTokens =
               typeof contextUsage?.tokens === "number" &&
               Number.isFinite(contextUsage.tokens) &&
@@ -998,11 +992,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             const effectiveAgyTokens =
               model?.provider === "antigravity"
                 ? (observedContextTokens ??
-                  cachedFootprint.agyTokens ??
-                  (cachedFootprint.awaitingPostCompactionTurn
+                  footprint.agyTokens ??
+                  (footprint.awaitingPostCompactionTurn
                     ? postCompactionEstimatedTokens
                     : undefined))
-                : cachedFootprint.nonAgyFallbackTokens;
+                : footprint.nonAgyFallbackTokens;
             const orchState =
               model?.provider === "antigravity" && isAgyOrchestratorModel(model?.id)
                 ? getOrchestratorState()
@@ -1022,8 +1016,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
               agyContextTokens: effectiveAgyTokens,
               modelContextWindow: model?.contextWindow,
               contextUsage,
-              usageTotals: cachedSnapshot.usageTotals,
-              latestCacheHitRate: cachedSnapshot.latestCacheHitRate,
+              usageTotals: snapshot.usageTotals,
+              latestCacheHitRate: snapshot.latestCacheHitRate,
               extensionStatuses: footerData.getExtensionStatuses(),
               theme,
             });
@@ -1380,6 +1374,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   let widgetScanInFlight = false;
   let widgetScanQueued = false;
   let agyAgentActive = false;
+  const authSignalTracker = new AgyAuthSignalTracker();
+  let authReconcileInFlight = false;
+  let stopAuthWatcher: (() => void) | undefined;
+  let idleReleaseTimer: ReturnType<typeof setTimeout> | undefined;
   let widgetPollTimer: ReturnType<typeof setInterval> | undefined;
   const WIDGET_POLL_MS = 2_000;
 
@@ -1388,6 +1386,55 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       if (entry.status === "running") return true;
     }
     return false;
+  }
+
+  function clearIdleDriverReleaseTimer(): void {
+    if (!idleReleaseTimer) return;
+    clearTimeout(idleReleaseTimer);
+    idleReleaseTimer = undefined;
+  }
+
+  function armIdleDriverReleaseTimer(): void {
+    clearIdleDriverReleaseTimer();
+    const idleMs = resolveAgyIdleReleaseMs();
+    if (idleMs <= 0) return;
+    idleReleaseTimer = setTimeout(() => {
+      idleReleaseTimer = undefined;
+      if (agyAgentActive || hasRunningSubagent()) {
+        armIdleDriverReleaseTimer();
+        return;
+      }
+      void runAntigravity(runtime, service.recycleIdle("idle")).catch(() => {});
+    }, idleMs);
+    idleReleaseTimer.unref?.();
+  }
+
+  async function reconcileExternalAuthSignal(ctx: ExtensionContext | undefined): Promise<boolean> {
+    if (authReconcileInFlight || agyAgentActive || hasRunningSubagent()) return false;
+    authReconcileInFlight = true;
+    try {
+      const changed = await authSignalTracker.detectExternalChange();
+      if (!changed) return false;
+      await runAntigravity(runtime, service.recycleIdle("auth-change")).catch(() => false);
+      triggerUsagePrewarm(ctx, { staleMs: 0 });
+      void discoverModels(true)
+        .then((refreshed) => {
+          currentCache = refreshed;
+          registerAntigravityProvider(refreshed.models);
+        })
+        .catch(() => {});
+      return true;
+    } finally {
+      authReconcileInFlight = false;
+    }
+  }
+
+  function ensureAuthSignalWatcher(): void {
+    if (stopAuthWatcher) return;
+    stopAuthWatcher = watchAgyAuthSignals(() => {
+      if (agyAgentActive || hasRunningSubagent()) return;
+      void reconcileExternalAuthSignal(activeSessionCtx).catch(() => {});
+    });
   }
 
   /** Active-tool snapshot for the provider's native re-execution fallback. */
@@ -2192,25 +2239,48 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
   }
 
+  let modelRefreshInFlight: Promise<void> | undefined;
+  let pendingLeaveAgyPromise: Promise<void> | undefined;
+
   async function refreshStaleModelsWhenSelected(): Promise<void> {
     if (modelCacheIsFresh(currentCache)) return;
-    const acpModels = await getWarmAcpDiscoveredModels();
-    const fresh = await discoverModels(true, acpModels);
-    currentCache = fresh;
-    registerAntigravityProvider(fresh.models);
+    if (modelRefreshInFlight) return modelRefreshInFlight;
+    modelRefreshInFlight = (async () => {
+      const acpModels = await getWarmAcpDiscoveredModels();
+      const fresh = await discoverModels(true, acpModels);
+      currentCache = fresh;
+      registerAntigravityProvider(fresh.models);
+    })().finally(() => {
+      modelRefreshInFlight = undefined;
+    });
+    return modelRefreshInFlight;
+  }
+
+  function triggerBackgroundModelRefresh(): void {
+    if (modelCacheIsFresh(currentCache) || modelRefreshInFlight) return;
+    void refreshStaleModelsWhenSelected().catch((error) => {
+      console.error("pi-agy: background model refresh failed", error);
+    });
   }
 
   // Startup registration must stay synchronous, and the picker needs a
   // correct list even when the default model is not from antigravity (the
   // session_start/model_select hooks only refresh once agy is selected): a
   // no-op for fresh caches, otherwise a background heal of the registration.
-  void refreshStaleModelsWhenSelected().catch((error) => {
-    console.error("pi-agy: background model refresh failed", error);
-  });
+  triggerBackgroundModelRefresh();
 
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    clearIdleDriverReleaseTimer();
     const provider = probeCtx(() => ctx.model?.provider);
-    if (!provider.stale) syncWrapperToolActivation(provider.value);
+    if (!provider.stale) {
+      syncWrapperToolActivation(provider.value);
+      if (provider.value === "antigravity") {
+        if (pendingLeaveAgyPromise) {
+          await pendingLeaveAgyPromise.catch(() => {});
+        }
+        await reconcileExternalAuthSignal(ctx);
+      }
+    }
     captureSkills(event.systemPromptOptions?.skills);
     refreshSkillTools();
   });
@@ -2328,11 +2398,22 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
 
   let usagePrewarmController: AbortController | undefined;
-  const triggerUsagePrewarm = (ctx: ExtensionContext | undefined) => {
-    if (!ctx?.hasUI || usagePrewarmController) return;
+  const triggerUsagePrewarm = (
+    ctx: ExtensionContext | undefined,
+    options?: { staleMs?: number },
+  ) => {
+    if (!ctx?.hasUI) return;
+    if (usagePrewarmController) {
+      if (options?.staleMs === 0) {
+        usagePrewarmController.abort();
+        usagePrewarmController = undefined;
+      } else {
+        return;
+      }
+    }
     const controller = new AbortController();
     usagePrewarmController = controller;
-    void prewarmAgyUsage({ signal: controller.signal }).finally(() => {
+    void prewarmAgyUsage({ signal: controller.signal, staleMs: options?.staleMs }).finally(() => {
       if (usagePrewarmController === controller) usagePrewarmController = undefined;
     });
   };
@@ -2424,6 +2505,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       updateAgyTasksWidget();
     }
     await persistConversationState(ctx);
+    await reconcileExternalAuthSignal(ctx);
+    armIdleDriverReleaseTimer();
     if (currentCache.source === "fallback") {
       const acpModels = await getWarmAcpDiscoveredModels();
       if (acpModels?.length) {
@@ -2533,6 +2616,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx: ExtensionContext) => {
     activeSessionCtx = ctx;
+    void authSignalTracker.syncBaseline();
+    ensureAuthSignalWatcher();
+    armIdleDriverReleaseTimer();
     const entriesProbe = probeCtx(() =>
       typeof ctx.sessionManager.getEntries === "function"
         ? ctx.sessionManager.getEntries()
@@ -2679,7 +2765,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     // model_select; non-agy sessions never touch agy at all.
     if (ctx.model?.provider === "antigravity") {
       await ensureBridgeRegistered(ctx.ui);
-      await refreshStaleModelsWhenSelected();
+      triggerBackgroundModelRefresh();
     }
   });
 
@@ -2691,8 +2777,6 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     activeSessionCtx = ctx;
     syncWrapperToolActivation(event.model?.provider);
     refreshToolModeStatus(ctx);
-    invalidateFooter?.();
-    requestFooterRender?.();
     const nextModelKey = event.model ? `${event.model.provider}:${event.model.id}` : undefined;
     if (
       selectedModelKey?.startsWith("antigravity:") &&
@@ -2700,22 +2784,34 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     ) {
       // Another provider/model can add context that the mutable agy
       // conversation never saw. Force a branch bootstrap when agy is selected
-      // again instead of silently resuming stale native history.
+      // again instead of silently resuming stale native history — run the
+      // child-process recycle asynchronously so `/model` closes instantaneously.
+      observedContextTokens = undefined;
+      persistedConversationKey = undefined;
       const cwd = probeCtx(() => ctx.cwd);
       if (!cwd.stale) {
-        const previousConversationId = await captureActiveConversationId();
-        await runAntigravity(runtime, service.setSession(cwd.value, undefined, true));
-        detachConversationMetadata(previousConversationId);
-        observedContextTokens = undefined;
-        persistedConversationKey = undefined;
+        const targetCwd = cwd.value;
+        const prev = pendingLeaveAgyPromise;
+        const job = (async () => {
+          await prev?.catch(() => {});
+          const previousConversationId = await captureActiveConversationId();
+          await runAntigravity(runtime, service.setSession(targetCwd, undefined, true));
+          detachConversationMetadata(previousConversationId);
+        })()
+          .catch(() => {
+            // Runtime may already be shut down if the session exited mid-switch.
+          })
+          .finally(() => {
+            if (pendingLeaveAgyPromise === job) pendingLeaveAgyPromise = undefined;
+          });
+        pendingLeaveAgyPromise = job;
       }
     }
     selectedModelKey = nextModelKey;
-    // The bridge exists only while an Antigravity model is selected.
     if (event.model?.provider === "antigravity") {
       const ui = probeCtx(() => ctx?.ui);
       await ensureBridgeRegistered(ui.stale ? undefined : ui.value);
-      await refreshStaleModelsWhenSelected();
+      triggerBackgroundModelRefresh();
       if (!ui.stale && ui.value) {
         updateOrchestrationStatus(ui.value);
         updateConsultStatus(ui.value);
@@ -2734,9 +2830,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           // Best effort
         }
       }
-      await teardownBridge();
     }
-    invalidateFooter?.();
     requestFooterRender?.();
   });
 
@@ -2861,6 +2955,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
     if (sessionNamePollTimer) clearInterval(sessionNamePollTimer);
     sessionNamePollTimer = undefined;
+    stopAuthWatcher?.();
+    stopAuthWatcher = undefined;
+    clearIdleDriverReleaseTimer();
     activeSessionCtx = undefined;
     agyAgentActive = false;
     if (widgetPollTimer) clearInterval(widgetPollTimer);
@@ -3718,41 +3815,84 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     "oauth-business",
     "gemini-api-key",
     "agent-platform",
+    "switch",
+    "logout",
     "status",
   ] as const;
 
+  async function resetSessionAfterAuthChange(ctx: ExtensionContext): Promise<void> {
+    const previousConversationId = await captureActiveConversationId();
+    await runAntigravity(runtime, service.setSession(ctx.cwd, undefined, true));
+    detachConversationMetadata(previousConversationId);
+    subagentRoster.clear();
+    liveSteps = [];
+    setAgyTasksWidget(0);
+    setAgyArtifactsWidget(0);
+    renderAgyStatusWidget(true);
+    appendConversationReset(ctx);
+    await authSignalTracker.syncBaseline();
+  }
+
   pi.registerCommand("agy-login", {
     description:
-      "Authenticate Antigravity via ACP (/agy-login [oauth-personal|oauth-business|gemini-api-key|agent-platform|status])",
+      "Authenticate or switch Antigravity account via ACP (/agy-login [oauth-personal|oauth-business|gemini-api-key|agent-platform|switch|logout|status])",
     getArgumentCompletions: (prefix) =>
       DEFAULT_ACP_AUTH_METHODS.filter((m) => m.startsWith(prefix.trim().toLowerCase())).map(
         (m) => ({ value: m, label: m }),
       ),
     handler: async (args, ctx) => {
-      const arg = args.trim();
-      if (/^status$/i.test(arg)) {
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const first = tokens[0]?.toLowerCase();
+      if (first === "status") {
         const snap = await runAntigravity(runtime, service.snapshot);
         const methods = snap.executor.authMethods;
         ctx.ui.notify(
           methods?.length
             ? `antigravity ACP auth methods:\n${methods
-                .map((m) => `• ${m.id}: ${m.name}${m.description ? ` — ${m.description}` : ""}`)
+                .map((m) => `• ${m.id}: ${m.name}${m.description ? ` (${m.description})` : ""}`)
                 .join("\n")}`
-            : `antigravity: ACP auth methods (${DEFAULT_ACP_AUTH_METHODS.filter((m) => m !== "status").join(", ")}). Run "/agy-login [method]" to authenticate.`,
+            : `antigravity: ACP auth methods (${DEFAULT_ACP_AUTH_METHODS.filter((m) => m !== "status" && m !== "logout" && m !== "switch").join(", ")}). Run "/agy-login [method|switch|logout]" to authenticate.`,
           "info",
         );
         return;
       }
-      const methodId = arg || undefined;
+      if (first === "logout") {
+        try {
+          const out = await runAntigravity(runtime, service.logout({ cwd: ctx.cwd }));
+          await resetSessionAfterAuthChange(ctx);
+          ctx.ui.notify(
+            out.alreadyLoggedOut
+              ? "antigravity: no active account session was signed in."
+              : "antigravity: logged out via ACP; warm driver reset cleanly.",
+            "info",
+          );
+        } catch (error) {
+          ctx.ui.notify(
+            `antigravity: ACP logout failed (${
+              error instanceof Error ? error.message : String(error)
+            }).`,
+            "error",
+          );
+        }
+        return;
+      }
+
+      const isSwitch = first === "switch";
+      const methodId = (isSwitch ? tokens[1] : tokens[0]) || undefined;
       ctx.ui.notify(
-        `antigravity: starting ACP authentication (${methodId ?? "oauth-personal"})...`,
+        `antigravity: starting ACP ${isSwitch ? "account switch" : "authentication"} (${methodId ?? "oauth-personal"})...`,
         "info",
       );
       try {
+        if (isSwitch) {
+          await runAntigravity(runtime, service.logout({ cwd: ctx.cwd }));
+        }
         const result = await runAntigravity(
           runtime,
           service.authenticate({ methodId, cwd: ctx.cwd }),
         );
+        await resetSessionAfterAuthChange(ctx);
+        triggerUsagePrewarm(ctx, { staleMs: 0 });
         const acpModels = await getWarmAcpDiscoveredModels();
         const refreshed = await discoverModels(true, acpModels);
         currentCache = refreshed;
@@ -4876,10 +5016,28 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         ) ?? [];
       const prefix = argumentPrefix.trim().toLowerCase();
       const probedOtherState = activeSessionCtx
-        ? probeCtx(() => ({
-            models: listOtherPiModels(activeSessionCtx!.modelRegistry),
-            contextTokens: activeSessionCtx!.getContextUsage?.()?.tokens,
-          }))
+        ? probeCtx(() => {
+            const sm = activeSessionCtx!.sessionManager as {
+              getSessionId(): string;
+              getLeafId?(): string | null;
+              getEntryCount?(): number;
+              getEntries?(): unknown[];
+              getBranch(): unknown[];
+            };
+            return {
+              models: listOtherPiModels(activeSessionCtx!.modelRegistry),
+              contextTokens: footerContextMemo.readContextTokens({
+                sessionId: sm.getSessionId(),
+                leafId: sm.getLeafId?.() ?? "",
+                entryCount: sm.getEntryCount?.(),
+                getBranch: () => sm.getBranch(),
+                getEntries: sm.getEntries ? () => sm.getEntries!() : undefined,
+                model: activeSessionCtx!.model,
+                observedAgyContextTokens: observedContextTokens,
+                getContextUsage: () => activeSessionCtx!.getContextUsage?.(),
+              }),
+            };
+          })
         : undefined;
       const otherState =
         probedOtherState && !probedOtherState.stale
