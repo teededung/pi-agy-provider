@@ -64,9 +64,11 @@ export interface PiToolsAgentBridge {
 /** One session-owned agent, discovered by agy without changing the workspace. */
 export function createPiToolsAgent(
   agentRoot = path.join(homedir(), ".gemini", "config", "agents"),
+  acpAgentRoot?: string,
 ) {
   const name = `pi-tools-${process.pid}-${randomUUID()}`;
   const directory = path.join(agentRoot, name);
+  const acpDirectory = acpAgentRoot ? path.join(acpAgentRoot, name) : undefined;
   let prepared = false;
   let preparedSignature: string | undefined;
 
@@ -82,7 +84,7 @@ export function createPiToolsAgent(
       if (prepared && preparedSignature === nextSignature) return;
       prepared = false;
       preparedSignature = undefined;
-      const definition = {
+      const baseDefinition = {
         name,
         description: PI_TOOLS_AGENT_DESCRIPTION,
         mainAgent: true,
@@ -90,6 +92,9 @@ export function createPiToolsAgent(
         inheritCustomizations: false,
         excludeDefaultComponents: true,
         tools: piToolsAgentNativeTools(options?.includeUpdateSteps),
+      };
+      const legacyDefinition = {
+        ...baseDefinition,
         mcpServers: [
           {
             name: bridge.serverName,
@@ -100,18 +105,38 @@ export function createPiToolsAgent(
           },
         ],
       };
+      const promptBody = piToolsAgentPrompt(bridge.serverName);
       await mkdir(directory, { recursive: true, mode: 0o700 });
       // JSON is valid YAML frontmatter and safely quotes the URL, name and token.
       await writeFile(
         path.join(directory, "agent.md"),
         `---
-${JSON.stringify(definition, null, 2)}
+${JSON.stringify(legacyDefinition, null, 2)}
 ---
 
-${piToolsAgentPrompt(bridge.serverName)}
+${promptBody}
 `,
         { mode: 0o600 },
       );
+      if (acpDirectory) {
+        // On agy >= 1.5.26 (`mcpCapabilities.http: true`), ACP `session/new` and
+        // `session/resume` deliver the bridge via `mcpServers` (synchronously
+        // preloaded before step 1). Keeping an isolated agent-only discovery root
+        // without `mcpServers` or `.agents/mcp_config.json` prevents duplicate
+        // bridge registration/renaming while preserving the full legacy files for
+        // `stream-json` and older `agy` binaries.
+        await mkdir(acpDirectory, { recursive: true, mode: 0o700 });
+        await writeFile(
+          path.join(acpDirectory, "agent.md"),
+          `---
+${JSON.stringify(baseDefinition, null, 2)}
+---
+
+${promptBody}
+`,
+          { mode: 0o600 },
+        );
+      }
       prepared = true;
       preparedSignature = nextSignature;
     },
@@ -119,6 +144,9 @@ ${piToolsAgentPrompt(bridge.serverName)}
       prepared = false;
       preparedSignature = undefined;
       await rm(directory, { recursive: true, force: true });
+      if (acpDirectory) {
+        await rm(acpDirectory, { recursive: true, force: true });
+      }
     },
     removeSync(): void {
       prepared = false;
@@ -127,6 +155,13 @@ ${piToolsAgentPrompt(bridge.serverName)}
         rmSync(directory, { recursive: true, force: true });
       } catch {
         // Best-effort cleanup on process exit.
+      }
+      if (acpDirectory) {
+        try {
+          rmSync(acpDirectory, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup on process exit.
+        }
       }
     },
   };

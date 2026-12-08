@@ -271,6 +271,28 @@ function safeNonNegativeInt(value: unknown): number | undefined {
  * strictly reject mutating actions during `readOnlyPermissions` turns without
  * respawning!
  */
+/**
+ * Resolve the `--add-dir` / `additionalDirectories` root for `pi-tools-*` custom
+ * agents on `agy >= 1.5.26` (`mcpCapabilities.http: true`). When the isolated
+ * `<mcpDirectory>/acp-agent/.agents/agents/<agent>/agent.md` exists (no
+ * `mcpServers` frontmatter and no `.agents/mcp_config.json`), prefer it so the
+ * bridge is registered exclusively via ACP `mcpServers` (synchronously preloaded
+ * on `session/new` and `session/resume` with zero duplicate/renamed servers).
+ */
+export function resolveAcpPiToolsDiscoveryDirectory(
+  mcpDirectory?: string,
+  agent?: string,
+): string | undefined {
+  if (!mcpDirectory) return undefined;
+  if (agent) {
+    const acpAgentRoot = path.join(mcpDirectory, "acp-agent");
+    if (existsSync(path.join(acpAgentRoot, ".agents", "agents", agent, "agent.md"))) {
+      return acpAgentRoot;
+    }
+  }
+  return mcpDirectory;
+}
+
 export function buildAcpAgyArgs(options: {
   cwd?: string;
   mcpDirectory?: string;
@@ -281,13 +303,20 @@ export function buildAcpAgyArgs(options: {
   if (options.cwd) {
     args.push("--add-dir", options.cwd);
   }
-  // On agy >= 1.5.26 (single-process `mcpCapabilities.http`), native mode delivers
-  // the Pi bridge purely via ACP `session/new` `mcpServers` without `--add-dir`
-  // `.agents/mcp_config.json`, preventing duplicate server registration/renaming.
-  // Custom agents (`pi-tools-*`) still need `--add-dir` so agy discovers `agent.md`.
-  const skipNativeMcpDir = !options.agent && supportsAgyHttpMcp(options.binaryVersion);
-  if (!skipNativeMcpDir && options.mcpDirectory && options.mcpDirectory !== options.cwd) {
-    args.push("--add-dir", options.mcpDirectory);
+  // On agy >= 1.5.26 (single-process `mcpCapabilities.http`):
+  // - Native mode delivers the Pi bridge purely via ACP `mcpServers` without
+  //   `--add-dir` `.agents/mcp_config.json`.
+  // - Custom agents (`pi-tools-*`) still need `--add-dir` to discover `agent.md`,
+  //   using the isolated `acp-agent/` subdir when available so `.agents/mcp_config.json`
+  //   is not also discovered and duplicated alongside ACP `mcpServers`.
+  const httpMcp = supportsAgyHttpMcp(options.binaryVersion);
+  const skipNativeMcpDir = !options.agent && httpMcp;
+  const discoveryDir =
+    httpMcp && options.agent
+      ? resolveAcpPiToolsDiscoveryDirectory(options.mcpDirectory, options.agent)
+      : options.mcpDirectory;
+  if (!skipNativeMcpDir && discoveryDir && discoveryDir !== options.cwd) {
+    args.push("--add-dir", discoveryDir);
   }
   if (options.agent) {
     args.push("--agent", options.agent);

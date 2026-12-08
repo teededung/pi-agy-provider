@@ -12,6 +12,7 @@ import {
   buildAcpChildEnvironment,
 } from "../lib/agy-acp-client.ts";
 import { AgyAcpDriverSession, isBridgedToolName } from "../lib/agy-acp-driver.ts";
+import { createPiToolsAgent } from "../lib/pi-tools-agent.ts";
 import {
   RECOMMENDED_AGY_VERSION,
   supportsAgyHttpMcp,
@@ -246,31 +247,59 @@ test("agy 1.5.26: AgyAcpClient parses mcpCapabilities.http + autoReview and pass
   fromServer.end();
 });
 
-test("agy 1.5.26: buildAcpAgyArgs and AgyAcpDriverSession deduplicate MCP bridge in native and pi-tools modes when httpMcp is supported", async (t) => {
-  // Spawn args: native mode on >= 1.5.26 omits --add-dir mcpDirectory; pi-tools keeps it; < 1.5.26 keeps it.
+test("agy 1.5.26: buildAcpAgyArgs and AgyAcpDriverSession preload Pi bridge via ACP mcpServers without duplicate agent.md / mcp_config.json registration", async (t) => {
+  const mcpCfg = createPrivateMcpConfig();
+  t.after(() => mcpCfg.remove());
+  await mcpCfg.write("http://127.0.0.1:55555/mcp", "tok-bridge");
+
+  const acpAgentDir = path.join(mcpCfg.directory, "acp-agent");
+  const piToolsAgent = createPiToolsAgent(
+    path.join(mcpCfg.directory, ".agents", "agents"),
+    path.join(acpAgentDir, ".agents", "agents"),
+  );
+  await piToolsAgent.prepare(
+    { serverName: mcpCfg.serverName, url: "http://127.0.0.1:55555/mcp", token: "tok-bridge" },
+    { includeUpdateSteps: true },
+  );
+
+  const { existsSync, readFileSync } = await import("node:fs");
+  const legacyAgentMd = readFileSync(
+    path.join(mcpCfg.directory, ".agents", "agents", piToolsAgent.name, "agent.md"),
+    "utf8",
+  );
+  const acpAgentMd = readFileSync(
+    path.join(acpAgentDir, ".agents", "agents", piToolsAgent.name, "agent.md"),
+    "utf8",
+  );
+  assert.match(legacyAgentMd, /"mcpServers"/);
+  assert.doesNotMatch(acpAgentMd, /"mcpServers"/);
+  assert.equal(existsSync(path.join(acpAgentDir, ".agents", "mcp_config.json")), false);
+
+  // Spawn args:
+  // - native mode on >= 1.5.26 omits --add-dir mcpDirectory
+  // - pi-tools mode on >= 1.5.26 points --add-dir at acp-agent (no mcp_config.json / no agent.mcpServers)
+  // - < 1.5.26 keeps full mcpDirectory
   assert.deepEqual(
-    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: "/bridge", binaryVersion: "1.5.26" }),
+    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: mcpCfg.directory, binaryVersion: "1.5.26" }),
     ["acp", "--add-dir", "/repo"],
   );
   assert.deepEqual(
     buildAcpAgyArgs({
       cwd: "/repo",
-      mcpDirectory: "/bridge",
-      agent: "pi-tools-123-abc",
+      mcpDirectory: mcpCfg.directory,
+      agent: piToolsAgent.name,
       binaryVersion: "1.5.26",
     }),
-    ["acp", "--add-dir", "/repo", "--add-dir", "/bridge", "--agent", "pi-tools-123-abc"],
+    ["acp", "--add-dir", "/repo", "--add-dir", acpAgentDir, "--agent", piToolsAgent.name],
   );
   assert.deepEqual(
-    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: "/bridge", binaryVersion: "1.5.25" }),
-    ["acp", "--add-dir", "/repo", "--add-dir", "/bridge"],
+    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: mcpCfg.directory, binaryVersion: "1.5.25" }),
+    ["acp", "--add-dir", "/repo", "--add-dir", mcpCfg.directory],
   );
 
-  const mcpCfg = createPrivateMcpConfig();
-  t.after(() => mcpCfg.remove());
-  await mcpCfg.write("http://127.0.0.1:55555/mcp", "tok-bridge");
-
-  // Pi-tools mode on 1.5.26: keeps additionalDirectories for agent.md, sends mcpServers: [] to avoid duplicate/rename collision
+  // Pi-tools mode on 1.5.26: MUST pass mcpServers via ACP so agy synchronously
+  // preloads the bridge before step 1, while pointing additionalDirectories at acp-agent
+  // so the bridge is never registered twice.
   const fakePi = createHttpMcpFakeAcpSpawn();
   const piDriver = new AgyAcpDriverSession();
   t.after(() => piDriver.close("shutdown"));
@@ -279,13 +308,14 @@ test("agy 1.5.26: buildAcpAgyArgs and AgyAcpDriverSession deduplicate MCP bridge
     model: "gemini-4-neon",
     effort: "high",
     cwd: "/repo",
-    agent: "pi-tools-123-abc",
+    agent: piToolsAgent.name,
     mcpDirectory: mcpCfg.directory,
     spawnOverride: fakePi.spawnOverride,
   });
   const piNew = fakePi.rpcLog.find((c) => c.method === "session/new")!;
-  assert.deepEqual(piNew.params.mcpServers, []);
-  assert.deepEqual(piNew.params.additionalDirectories, [mcpCfg.directory]);
+  assert.equal(piNew.params.mcpServers.length, 1);
+  assert.equal(piNew.params.mcpServers[0].name, mcpCfg.serverName);
+  assert.deepEqual(piNew.params.additionalDirectories, [acpAgentDir]);
   assert.deepEqual(piDriver.snapshot().acpCapabilities, {
     httpMcp: true,
     autoReview: true,

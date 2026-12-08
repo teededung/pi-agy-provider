@@ -1189,7 +1189,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   const mcpConfig = createPrivateMcpConfig();
   const bridge = new AgyPiBridge(mcpConfig.serverName);
   const bridgeToken = randomUUID();
-  const piToolsAgent = createPiToolsAgent(path.join(mcpConfig.directory, ".agents", "agents"));
+  const piToolsAgent = createPiToolsAgent(
+    path.join(mcpConfig.directory, ".agents", "agents"),
+    path.join(mcpConfig.directory, "acp-agent", ".agents", "agents"),
+  );
   bridge.requireToken(bridgeToken);
   bridge.setOnCall((call) => {
     const cleanedArgs = toolSummaries.recordBridgeCall(

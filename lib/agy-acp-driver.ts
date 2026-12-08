@@ -26,6 +26,7 @@ import {
   modelsFromAcpSessionState,
   normalizeAcpTurnUsageForStepCount,
   readAcpMcpServersFromDirectory,
+  resolveAcpPiToolsDiscoveryDirectory,
   selectAcpPermissionOutcome,
   type AcpAuthMethod,
   type AcpChildProcess,
@@ -51,7 +52,12 @@ import {
   rememberLegacyEffortSuffixModel,
   type AgyTurnRequest,
 } from "./agy-client.ts";
-import { AgyCompatibilityError, checkAgyBinary, formatAgyInstallHint } from "./agy-diagnostics.ts";
+import {
+  AgyCompatibilityError,
+  checkAgyBinary,
+  formatAgyInstallHint,
+  supportsAgyHttpMcp,
+} from "./agy-diagnostics.ts";
 import {
   AgyDriverSession,
   type AgyDriverState,
@@ -559,10 +565,14 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
 
     let settledCid = request.conversationId;
     if (request.conversationId) {
+      const metadataDir =
+        supportsAgyHttpMcp(binaryVersion) && isPiToolsAgentName(request.agent)
+          ? resolveAcpPiToolsDiscoveryDirectory(request.mcpDirectory, request.agent)
+          : request.mcpDirectory;
       prepareAgyConversationBridgeMetadata(
         request.conversationId,
         request.agent,
-        request.mcpDirectory,
+        metadataDir,
       );
     }
 
@@ -1229,26 +1239,27 @@ async function awaitTurnExecution(
   try {
     await Promise.race([client.initialize(request.signal), interrupted]);
 
-    // On agy >= 1.5.26 (`mcpCapabilities.http: true`), avoid registering the same
-    // Pi bridge server twice (which causes 1.5.26 to rename the colliding client
-    // server):
-    // - In `pi` tools mode, `agent.md` already declares the bridge with eager tools;
-    //   keep `additionalDirectories` for agent discovery and pass `mcpServers: []`.
-    // - In `native` mode, deliver the bridge purely via ACP `mcpServers` (whose
-    //   core tools opt into eager loading via `_meta["antigravity/alwaysLoad"]`)
-    //   and omit `mcpDirectory` from `additionalDirectories` to avoid colliding
-    //   with `.agents/mcp_config.json`.
+    // Always pass the Pi bridge via ACP `mcpServers` so `agy` synchronously
+    // preloads its tools during `session/new` and `session/resume` BEFORE step 1
+    // builds model tool declarations (omitting `mcpServers` causes `agent.md`
+    // servers to race asynchronously with step 1 and disappear from the toolset).
+    // On agy >= 1.5.26 (`mcpCapabilities.http: true`), deduplicate on the
+    // discovery side instead:
+    // - In `pi` tools mode, point `additionalDirectories` at `<mcpDir>/acp-agent`
+    //   (which contains only `agent.md` without `mcpServers` and no `mcp_config.json`).
+    // - In `native` mode, omit `mcpDirectory` from `additionalDirectories`.
     const httpMcp = client.supportsHttpMcp();
-    const additionalDirectories =
-      request.mcpDirectory &&
-      request.mcpDirectory !== cwd &&
-      !(httpMcp && !isPiToolsAgent)
-        ? [request.mcpDirectory]
-        : undefined;
-    const mcpServers =
+    const discoveryDir =
       httpMcp && isPiToolsAgent
-        ? []
-        : readAcpMcpServersFromDirectory(request.mcpDirectory);
+        ? resolveAcpPiToolsDiscoveryDirectory(request.mcpDirectory, request.agent)
+        : request.mcpDirectory;
+    const additionalDirectories =
+      discoveryDir &&
+      discoveryDir !== cwd &&
+      !(httpMcp && !isPiToolsAgent)
+        ? [discoveryDir]
+        : undefined;
+    const mcpServers = readAcpMcpServersFromDirectory(request.mcpDirectory);
     const mcpFingerprint = JSON.stringify(mcpServers);
 
     if (sessionId) {
