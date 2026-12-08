@@ -487,6 +487,19 @@ export async function deleteDisposableAgyConversation(
         } catch {
           // Best-effort
         }
+        try {
+          const parentRows = summaryDb
+            .prepare("SELECT conversation_id FROM conversation_parents WHERE LOWER(parent_id) = ?")
+            .all(current) as Array<{ conversation_id?: string }>;
+          for (const row of parentRows) {
+            const childId = row.conversation_id?.trim().toLowerCase();
+            if (childId && /^[0-9a-f-]{36}$/i.test(childId) && !idsToDelete.has(childId)) {
+              queue.push(childId);
+            }
+          }
+        } catch {
+          // Optional table on older agy versions
+        }
       }
     }
 
@@ -510,6 +523,26 @@ export async function deleteDisposableAgyConversation(
         }
       } catch {
         // Optional column on older/minimal test tables
+      }
+      try {
+        const deleteFts = summaryDb.prepare(
+          "DELETE FROM conversations_fts WHERE LOWER(conversation_id) = ?",
+        );
+        for (const cid of idsToDelete) {
+          deleteFts.run(cid);
+        }
+      } catch {
+        // Optional FTS table on older agy versions
+      }
+      try {
+        const deleteParentEdge = summaryDb.prepare(
+          "DELETE FROM conversation_parents WHERE LOWER(conversation_id) = ? OR LOWER(parent_id) = ?",
+        );
+        for (const cid of idsToDelete) {
+          deleteParentEdge.run(cid, cid);
+        }
+      } catch {
+        // Optional parent-edge table on older agy versions
       }
     }
   } finally {

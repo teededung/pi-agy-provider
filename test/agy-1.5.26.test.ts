@@ -25,6 +25,7 @@ import {
 } from "../lib/agy-thoughts.ts";
 import { AgyPiBridge } from "../lib/bridge.ts";
 import {
+  deleteDisposableAgyConversation,
   formatAgyConversationTitle,
   renameAgyConversationsForSessionFile,
   resolveAgyConversationSequence,
@@ -550,6 +551,65 @@ test("conversation titles: formatAgyConversationTitle, resolveAgyConversationSeq
     assert.match(readFileSync(path.join(annotationsDir, `${c1}.pbtxt`), "utf8"), /title:"auto @hoiphuc"/);
     assert.match(readFileSync(path.join(annotationsDir, `${c2}.pbtxt`), "utf8"), /title:"auto @hoiphuc \(2\)"/);
     assert.match(readFileSync(path.join(annotationsDir, `${c3}.pbtxt`), "utf8"), /title:"auto @hoiphuc \(3\)"/);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("agy 1.5.26: deleteDisposableAgyConversation traverses conversation_parents and purges conversations_fts + conversation_parents", async () => {
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agy-1526-delete-tables-"));
+  try {
+    const { mkdirSync } = await import("node:fs");
+    const agyBase = path.join(fakeHome, ".gemini", "antigravity-cli");
+    mkdirSync(path.join(agyBase, "conversations"), { recursive: true });
+    mkdirSync(path.join(agyBase, "conversations_precompact"), { recursive: true });
+
+    const rootCid = "aaaaaaaa-1111-4111-8111-111111111526";
+    const childCid = "bbbbbbbb-2222-4222-8222-222222221526";
+    const keepCid = "cccccccc-3333-4333-8333-333333331526";
+
+    for (const cid of [rootCid, childCid, keepCid]) {
+      writeFileSync(path.join(agyBase, "conversations", `${cid}.db`), "db");
+      writeFileSync(path.join(agyBase, "conversations_precompact", `${cid}.db`), "pre");
+    }
+
+    const dbPath = path.join(agyBase, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, title TEXT);
+      CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, searchable_text);
+    `);
+    for (const [cid, title] of [
+      [rootCid, "Root"],
+      [childCid, "Child"],
+      [keepCid, "Keep"],
+    ] as const) {
+      db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(cid, null, title);
+      db.prepare("INSERT INTO conversations_fts VALUES (?, ?, ?)").run(cid, title, `${title} text`);
+    }
+    db.prepare("INSERT INTO conversation_parents VALUES (?, ?)").run(childCid, rootCid);
+    db.close();
+
+    await deleteDisposableAgyConversation(rootCid, fakeHome);
+
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    const summaries = (
+      checkDb.prepare("SELECT conversation_id FROM conversation_summaries").all() as Array<{
+        conversation_id: string;
+      }>
+    ).map((r) => r.conversation_id);
+    const ftsRows = (
+      checkDb.prepare("SELECT conversation_id FROM conversations_fts").all() as Array<{
+        conversation_id: string;
+      }>
+    ).map((r) => r.conversation_id);
+    const parentRows = checkDb.prepare("SELECT conversation_id FROM conversation_parents").all();
+    checkDb.close();
+
+    assert.deepEqual(summaries, [keepCid]);
+    assert.deepEqual(ftsRows, [keepCid]);
+    assert.deepEqual(parentRows, []);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
