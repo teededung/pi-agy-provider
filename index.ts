@@ -162,11 +162,13 @@ import {
 import {
   deleteAgyConversationsForSessionFile,
   deleteDisposableAgyConversation,
+  deriveFallbackAgyConversationTitle,
   detachAgyConversationBridgeMetadata,
   formatAgyConversationTitle,
   readAgyConversationMetadata,
   renameAgyConversationsForSessionFile,
   resolveAgyConversationSequence,
+  shouldApplyFallbackAgyTitle,
   sweepStalePiToolsConversations,
   syncAgyConversationTitle,
 } from "./lib/conversation-metadata.ts";
@@ -1068,7 +1070,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       sessionId: ctx.sessionManager.getSessionId(),
       entries: ctx.sessionManager.getEntries(),
     }));
-    if (probe.stale || probe.value.provider !== "antigravity" || !probe.value.sessionName) return;
+    if (probe.stale || probe.value.provider !== "antigravity") return;
+    const explicitName = probe.value.sessionName || undefined;
+    const baseTitle = explicitName ?? deriveFallbackAgyConversationTitle(probe.value.entries);
+    if (!baseTitle) return;
     const conversationId =
       knownConversationId ?? (await runAntigravity(runtime, service.snapshot)).conversationId;
     if (!conversationId) return;
@@ -1077,10 +1082,14 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       probe.value.sessionId,
       conversationId,
     );
-    const effectiveTitle = formatAgyConversationTitle(probe.value.sessionName, sequence);
+    const effectiveTitle = formatAgyConversationTitle(baseTitle, sequence);
     if (!effectiveTitle) return;
-    const titleKey = `${conversationId}:${effectiveTitle}`;
+    const titleKey = `${conversationId}:${explicitName ? "explicit" : "fallback"}:${effectiveTitle}`;
     if (titleKey === lastSyncedSessionTitleKey) return;
+    if (!explicitName && !(await shouldApplyFallbackAgyTitle(conversationId))) {
+      lastSyncedSessionTitleKey = titleKey;
+      return;
+    }
     if (await syncAgyConversationTitle(conversationId, effectiveTitle)) {
       lastSyncedSessionTitleKey = titleKey;
       detachAgyConversationBridgeMetadata(conversationId);

@@ -303,6 +303,25 @@ export async function syncAgyConversationTitle(
         () => resolve(),
       );
     });
+    // Also update FTS5 search title on agy >= 1.5.26 so `/resume` search does not keep `<session_instructions>`
+    if (existsSync(dbPath)) {
+      let ftsDb: DatabaseSync | undefined;
+      try {
+        ftsDb = new DatabaseSync(dbPath);
+        ftsDb.exec("PRAGMA busy_timeout = 2000;");
+        ftsDb
+          .prepare("UPDATE conversations_fts SET title = ? WHERE LOWER(conversation_id) = ?")
+          .run(normalized, conversationId.toLowerCase());
+      } catch {
+        // Optional FTS table on older agy versions
+      } finally {
+        try {
+          ftsDb?.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
     updated = true;
   } catch {
     // Best-effort
@@ -632,6 +651,133 @@ export async function deleteAgyConversationsForSessionFile(
     await deleteDisposableAgyConversation(id, homeDirectory);
   }
   return ids;
+}
+
+const SYNTHETIC_AGY_TITLE_RE =
+  /^<(?:session_instructions|restored_session_context|system_instruction|USER_REQUEST)\b/i;
+
+/**
+ * Returns true when an Antigravity title is missing/empty or shows one of
+ * `pi-agy-provider`'s opening prompt wrapper tags (e.g. `<session_instructions>`).
+ */
+export function isSyntheticAgyTitle(title: string | undefined): boolean {
+  const trimmed = title?.trim();
+  if (!trimmed) return true;
+  return SYNTHETIC_AGY_TITLE_RE.test(trimmed);
+}
+
+function extractUserMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    const rec = record(block);
+    if (rec?.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      parts.push(rec.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function sanitizeFallbackTitleText(raw: string, maxLength: number): string | undefined {
+  const stripped = raw
+    .replace(/<session_instructions>[\s\S]*?<\/session_instructions>/gi, "\n")
+    .replace(/<restored_session_context>[\s\S]*?<\/restored_session_context>/gi, "\n")
+    .replace(/<system_instruction>[\s\S]*?<\/system_instruction>/gi, "\n")
+    .replace(/<\/?USER_REQUEST>/gi, "\n")
+    .replace(/\[\[image\d*\]\]\([^)]*\)/gi, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+
+  for (const rawLine of stripped.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/\s+/g, " ").trim();
+    if (!cleaned || isSyntheticAgyTitle(cleaned)) continue;
+    const chars = Array.from(cleaned);
+    if (chars.length <= maxLength) return cleaned;
+    const budget = Math.max(1, maxLength - 3);
+    return `${chars.slice(0, budget).join("").trimEnd()}...`;
+  }
+  return undefined;
+}
+
+/**
+ * Derive a clean single-line fallback Antigravity title from the first real
+ * user message in a Pi session when the session has not been explicitly named
+ * with `/name`. Prevents `agy` native from displaying `<session_instructions>`.
+ */
+export function deriveFallbackAgyConversationTitle(
+  entries: readonly unknown[] | undefined,
+  maxLength = 80,
+): string | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  for (const rawEntry of entries) {
+    const parsed = record(rawEntry);
+    if (parsed?.type !== "message") continue;
+    const msg = record(parsed.message);
+    if (msg?.role !== "user") continue;
+    const text = extractUserMessageText(msg.content);
+    if (!text) continue;
+    const candidate = sanitizeFallbackTitleText(text, maxLength);
+    if (candidate) return candidate;
+  }
+  return undefined;
+}
+
+function parsePbtxtTitle(text: string): string | undefined {
+  const match = text.match(/title\s*:\s*"((?:\\.|[^"\\])*)"/);
+  if (!match?.[1]) return undefined;
+  return match[1].replace(/\\(["\\])/g, "$1").trim() || undefined;
+}
+
+/**
+ * Returns true only when `conversationId` currently has no real native/F2 title
+ * (missing, empty, or synthetic wrapper tag like `<session_instructions>`).
+ * Ensures unnamed Pi sessions never clobber titles renamed in `agy` or
+ * auto-generated cleanly by Antigravity.
+ */
+export async function shouldApplyFallbackAgyTitle(
+  conversationId: string,
+  homeDirectory = os.homedir(),
+): Promise<boolean> {
+  const cleanId = conversationId?.trim();
+  if (!cleanId) return false;
+  const baseDir = path.join(homeDirectory, ".gemini", "antigravity-cli");
+
+  try {
+    const pbtxtPath = path.join(baseDir, "annotations", `${cleanId}.pbtxt`);
+    const pbtxt = await fs.readFile(pbtxtPath, "utf-8");
+    const pbtxtTitle = parsePbtxtTitle(pbtxt);
+    if (pbtxtTitle && !isSyntheticAgyTitle(pbtxtTitle)) {
+      return false;
+    }
+  } catch {
+    // Missing or unreadable pbtxt; check SQLite summary next
+  }
+
+  const dbPath = path.join(baseDir, "conversation_summaries.db");
+  if (existsSync(dbPath)) {
+    let summaryDb: DatabaseSync | undefined;
+    try {
+      summaryDb = new DatabaseSync(dbPath, { readOnly: true });
+      summaryDb.exec("PRAGMA busy_timeout = 1000;");
+      const row = summaryDb
+        .prepare("SELECT title FROM conversation_summaries WHERE LOWER(conversation_id) = ?")
+        .get(cleanId.toLowerCase()) as { title?: unknown } | undefined;
+      const dbTitle = typeof row?.title === "string" ? row.title.trim() : undefined;
+      if (dbTitle && !isSyntheticAgyTitle(dbTitle)) {
+        return false;
+      }
+    } catch {
+      // Best-effort
+    } finally {
+      try {
+        summaryDb?.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  return true;
 }
 
 /**

@@ -26,9 +26,13 @@ import {
 import { AgyPiBridge } from "../lib/bridge.ts";
 import {
   deleteDisposableAgyConversation,
+  deriveFallbackAgyConversationTitle,
   formatAgyConversationTitle,
+  isSyntheticAgyTitle,
   renameAgyConversationsForSessionFile,
   resolveAgyConversationSequence,
+  shouldApplyFallbackAgyTitle,
+  syncAgyConversationTitle,
 } from "../lib/conversation-metadata.ts";
 import {
   AGY_CONVERSATION_STATE_ENTRY,
@@ -610,6 +614,123 @@ test("agy 1.5.26: deleteDisposableAgyConversation traverses conversation_parents
     assert.deepEqual(summaries, [keepCid]);
     assert.deepEqual(ftsRows, [keepCid]);
     assert.deepEqual(parentRows, []);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("conversation titles: unnamed Pi sessions derive clean fallback title and never clobber real native titles", async () => {
+  // 1. Strip image markdown references, unwrap synthetic wrappers, skip empty/synthetic messages
+  const entries = [
+    {
+      type: "message",
+      message: {
+        role: "user",
+        content: [{ type: "image", data: "abc", mimeType: "image/png" }],
+      },
+    },
+    {
+      type: "message",
+      message: {
+        role: "user",
+        content: "<session_instructions>\nrules only\n</session_instructions>",
+      },
+    },
+    {
+      type: "message",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "[[image1]](file:///Users/demo/Shottr%202026.png) ở trang /skill/5041 giúp mình gỡ bỏ phần hiển thị thừa\ndòng thứ hai",
+          },
+        ],
+      },
+    },
+  ];
+  assert.equal(
+    deriveFallbackAgyConversationTitle(entries),
+    "ở trang /skill/5041 giúp mình gỡ bỏ phần hiển thị thừa",
+  );
+
+  // Long first prompt gets truncated cleanly with ellipsis
+  const longEntries = [
+    {
+      type: "message",
+      message: {
+        role: "user",
+        content: "a".repeat(120),
+      },
+    },
+  ];
+  const truncated = deriveFallbackAgyConversationTitle(longEntries, 40)!;
+  assert.ok(truncated.length <= 40);
+  assert.ok(truncated.endsWith("..."));
+
+  // Synthetic title classifier
+  assert.equal(isSyntheticAgyTitle(undefined), true);
+  assert.equal(isSyntheticAgyTitle(""), true);
+  assert.equal(isSyntheticAgyTitle("<session_instructions>"), true);
+  assert.equal(isSyntheticAgyTitle("<restored_session_context>"), true);
+  assert.equal(isSyntheticAgyTitle("check marco"), false);
+
+  // 2. shouldApplyFallbackAgyTitle: allow on missing/empty/synthetic, block on real pbtxt or real DB title
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agy-fallback-title-"));
+  try {
+    const { mkdirSync } = await import("node:fs");
+    const agyBase = path.join(fakeHome, ".gemini", "antigravity-cli");
+    mkdirSync(path.join(agyBase, "annotations"), { recursive: true });
+
+    const emptyCid = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const syntheticCid = "22222222-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+    const nativeAutoCid = "33333333-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+    const f2RenamedCid = "44444444-aaaa-4aaa-8aaa-aaaaaaaaaaa4";
+
+    const dbPath = path.join(agyBase, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, raw_summary BLOB);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, searchable_text);
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(emptyCid, "");
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(
+      syntheticCid,
+      "<session_instructions>",
+    );
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(
+      nativeAutoCid,
+      "Fix Skill Display",
+    );
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(f2RenamedCid, "");
+    db.prepare("INSERT INTO conversations_fts VALUES (?, ?, ?)").run(
+      syntheticCid,
+      "<session_instructions>",
+      "body",
+    );
+    db.close();
+
+    writeFileSync(
+      path.join(agyBase, "annotations", `${f2RenamedCid}.pbtxt`),
+      'title:"Custom F2 Name"\n',
+      "utf8",
+    );
+
+    assert.equal(await shouldApplyFallbackAgyTitle(emptyCid, fakeHome), true);
+    assert.equal(await shouldApplyFallbackAgyTitle(syntheticCid, fakeHome), true);
+    assert.equal(await shouldApplyFallbackAgyTitle(nativeAutoCid, fakeHome), false);
+    assert.equal(await shouldApplyFallbackAgyTitle(f2RenamedCid, fakeHome), false);
+
+    // 3. syncAgyConversationTitle also replaces `<session_instructions>` in conversations_fts
+    await syncAgyConversationTitle(syntheticCid, "Fix skill 5041", fakeHome);
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    const ftsTitles = (
+      checkDb
+        .prepare("SELECT title FROM conversations_fts WHERE conversation_id = ?")
+        .all(syntheticCid) as Array<{ title: string }>
+    ).map((r) => r.title);
+    checkDb.close();
+    assert.deepEqual(ftsTitles, ["Fix skill 5041"]);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
