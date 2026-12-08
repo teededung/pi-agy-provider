@@ -56,7 +56,7 @@ import {
   type AgyTurnOutcome,
   type SlidingDeadline,
 } from "./reducer.ts";
-import { AgyThoughtTracker } from "./agy-thoughts.ts";
+import { AgyThoughtTracker, resolveUpstreamStreamWaitWindowMs } from "./agy-thoughts.ts";
 
 export type AgyDriverState = "idle" | "starting" | "ready" | "running" | "stopping" | "dead";
 export type AgyExecutorCloseReason = "recycle" | "abort" | "shutdown";
@@ -115,6 +115,12 @@ export interface AgyExecutorSnapshot {
   acpQuota?: AcpQuotaSnapshot;
   discoveredModels?: AgyModelInfo[];
   authMethods?: AcpAuthMethod[];
+  acpCapabilities?: {
+    httpMcp?: boolean;
+    autoReview?: boolean;
+    sessionFork?: boolean;
+    logout?: boolean;
+  };
 }
 
 export interface AgyTurnExecutor {
@@ -327,7 +333,11 @@ export class AgyDriverSession implements AgyTurnExecutor {
   #createThoughtTracker: (conversationId?: string, modelId?: string) => AgyThoughtTracker = (
     conversationId,
     modelId,
-  ) => new AgyThoughtTracker(conversationId, undefined, modelId ? { modelId } : undefined);
+  ) =>
+    new AgyThoughtTracker(conversationId, undefined, {
+      ...(modelId ? { modelId } : {}),
+      upstreamStreamWaitWindowMs: resolveUpstreamStreamWaitWindowMs(this.#config?.binaryVersion),
+    });
   #parkedPollMs = STALL_PARKED_POLL_MS;
   #parkedLimit = STALL_PARKED_LIMIT;
   /** Early parked-answer watch interval; 0 disables it (stall budget only). */

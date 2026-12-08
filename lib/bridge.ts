@@ -21,8 +21,33 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ImageContent, JsonObject, TextContent } from "@earendil-works/pi-ai";
+import { EAGER_PI_BRIDGE_TOOLS } from "./pi-tools-agent.ts";
 import { WRAPPER_TOOL_NAME } from "./prompt.ts";
 import type { AgyToolMode } from "./tool-mode.ts";
+
+const EAGER_BRIDGE_TOOL_SET = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
+
+interface BridgeToolListEntry {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  _meta?: { "antigravity/alwaysLoad": true };
+}
+
+function buildBridgeToolEntry(
+  prefixedName: string,
+  description: string,
+  inputSchema: unknown,
+): BridgeToolListEntry {
+  return {
+    name: prefixedName,
+    description,
+    inputSchema,
+    ...(EAGER_BRIDGE_TOOL_SET.has(prefixedName)
+      ? { _meta: { "antigravity/alwaysLoad": true as const } }
+      : {}),
+  };
+}
 
 export const BRIDGE_SERVER_NAME = "pi-bridge";
 export const BRIDGE_TOOL_PREFIX = "pi__";
@@ -218,17 +243,20 @@ export class AgyPiBridge {
     const catalog = [
       ...this.#tools
         .filter((tool) => !this.#dynamic.has(tool.name))
-        .map((tool) => ({
-          name: `${BRIDGE_TOOL_PREFIX}${tool.name}`,
-          description:
+        .map((tool) =>
+          buildBridgeToolEntry(
+            `${BRIDGE_TOOL_PREFIX}${tool.name}`,
             tool.description || `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
-          inputSchema: tool.parameters,
-        })),
-      ...[...this.#dynamic].map(([name, definition]) => ({
-        name: `${BRIDGE_TOOL_PREFIX}${name}`,
-        description: definition.description,
-        inputSchema: definition.parameters,
-      })),
+            tool.parameters,
+          ),
+        ),
+      ...[...this.#dynamic].map(([name, definition]) =>
+        buildBridgeToolEntry(
+          `${BRIDGE_TOOL_PREFIX}${name}`,
+          definition.description,
+          definition.parameters,
+        ),
+      ),
     ].sort((a, b) => a.name.localeCompare(b.name));
     const digest = createHash("sha256").update(canonicalJson(catalog)).digest("hex");
     if (digest === this.#catalogDigest) return false;
@@ -461,18 +489,21 @@ export class AgyPiBridge {
             tools: [
               ...this.#tools
                 .filter((tool) => !this.#dynamic.has(tool.name))
-                .map((tool) => ({
-                  name: `${BRIDGE_TOOL_PREFIX}${tool.name}`,
-                  description:
+                .map((tool) =>
+                  buildBridgeToolEntry(
+                    `${BRIDGE_TOOL_PREFIX}${tool.name}`,
                     tool.description ||
-                    `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
-                  inputSchema: tool.parameters,
-                })),
-              ...[...this.#dynamic].map(([name, definition]) => ({
-                name: `${BRIDGE_TOOL_PREFIX}${name}`,
-                description: definition.description,
-                inputSchema: definition.parameters,
-              })),
+                      `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
+                    tool.parameters,
+                  ),
+                ),
+              ...[...this.#dynamic].map(([name, definition]) =>
+                buildBridgeToolEntry(
+                  `${BRIDGE_TOOL_PREFIX}${name}`,
+                  definition.description,
+                  definition.parameters,
+                ),
+              ),
             ],
           },
         };

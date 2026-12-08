@@ -163,8 +163,10 @@ import {
   deleteAgyConversationsForSessionFile,
   deleteDisposableAgyConversation,
   detachAgyConversationBridgeMetadata,
+  formatAgyConversationTitle,
   readAgyConversationMetadata,
   renameAgyConversationsForSessionFile,
+  resolveAgyConversationSequence,
   sweepStalePiToolsConversations,
   syncAgyConversationTitle,
 } from "./lib/conversation-metadata.ts";
@@ -1063,14 +1065,23 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const probe = probeCtx(() => ({
       provider: ctx.model?.provider,
       sessionName: ctx.sessionManager.getSessionName()?.trim(),
+      sessionId: ctx.sessionManager.getSessionId(),
+      entries: ctx.sessionManager.getEntries(),
     }));
     if (probe.stale || probe.value.provider !== "antigravity" || !probe.value.sessionName) return;
     const conversationId =
       knownConversationId ?? (await runAntigravity(runtime, service.snapshot)).conversationId;
     if (!conversationId) return;
-    const titleKey = `${conversationId}:${probe.value.sessionName}`;
+    const sequence = resolveAgyConversationSequence(
+      probe.value.entries,
+      probe.value.sessionId,
+      conversationId,
+    );
+    const effectiveTitle = formatAgyConversationTitle(probe.value.sessionName, sequence);
+    if (!effectiveTitle) return;
+    const titleKey = `${conversationId}:${effectiveTitle}`;
     if (titleKey === lastSyncedSessionTitleKey) return;
-    if (await syncAgyConversationTitle(conversationId, probe.value.sessionName)) {
+    if (await syncAgyConversationTitle(conversationId, effectiveTitle)) {
       lastSyncedSessionTitleKey = titleKey;
       detachAgyConversationBridgeMetadata(conversationId);
     }
@@ -3838,6 +3849,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           "warning",
         );
       }
+      const sessionFile = probeCtx(() => ctx.sessionManager.getSessionFile());
+      if (!sessionFile.stale && sessionFile.value) {
+        await renameAgyConversationsForSessionFile(sessionFile.value, sessionName ?? name);
+      }
       await syncSessionNameToAgy(ctx);
       ctx.ui.notify(`Session name set: ${sessionName ?? name}`, "info");
     },
@@ -4007,7 +4022,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         );
         if (isBelowRecommendedAgy(binary.version)) {
           lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP cancel/auth/error/diff fixes, Carbon thinking fix, and background-input/stall fixes); run \`agy update\`.`,
+            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP HTTP MCP, restored 5m stream timeout, clean logout/re-login, fork/usage/diff fixes); run \`agy update\`.`,
           );
         }
       } else {
@@ -4097,6 +4112,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         }
         if (executor.authMethods?.length) {
           lines.push(`acp auth methods: ${executor.authMethods.map((m) => m.id).join(", ")}`);
+        }
+        if (executor.acpCapabilities) {
+          const capList = [
+            executor.acpCapabilities.httpMcp ? "http-mcp" : undefined,
+            executor.acpCapabilities.autoReview ? "auto-review" : undefined,
+            executor.acpCapabilities.sessionFork ? "fork" : undefined,
+            executor.acpCapabilities.logout ? "logout" : undefined,
+          ].filter(Boolean);
+          lines.push(`acp capabilities: ${capList.join(", ") || "none"}`);
         }
       } catch (error) {
         lines.push(`driver: ERROR ${error instanceof Error ? error.message : String(error)}`);

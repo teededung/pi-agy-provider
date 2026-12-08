@@ -8,6 +8,7 @@ import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { splitAgyModelEffort, type AgyEffort } from "./agy-client.ts";
+import { supportsAgyHttpMcp, supportsAgySystemProxy } from "./agy-diagnostics.ts";
 import type { AgyExecutionMode } from "./agy-profile.ts";
 import { asAgyEffort, mergeAgyModels, type AgyModelInfo } from "./models.ts";
 import {
@@ -93,10 +94,17 @@ export interface AcpInitializeResponse {
       fork?: Record<string, unknown>;
       additionalDirectories?: Record<string, unknown>;
     };
+    mcpCapabilities?: {
+      http?: boolean;
+    };
+    mcp_capabilities?: {
+      http?: boolean;
+    };
     _meta?: {
       antigravity?: {
         tier?: boolean;
         systemPrompt?: { append?: boolean };
+        autoReview?: boolean;
       };
     };
   };
@@ -267,12 +275,18 @@ export function buildAcpAgyArgs(options: {
   cwd?: string;
   mcpDirectory?: string;
   agent?: string;
+  binaryVersion?: string;
 }): string[] {
   const args = ["acp"];
   if (options.cwd) {
     args.push("--add-dir", options.cwd);
   }
-  if (options.mcpDirectory && options.mcpDirectory !== options.cwd) {
+  // On agy >= 1.5.26 (single-process `mcpCapabilities.http`), native mode delivers
+  // the Pi bridge purely via ACP `session/new` `mcpServers` without `--add-dir`
+  // `.agents/mcp_config.json`, preventing duplicate server registration/renaming.
+  // Custom agents (`pi-tools-*`) still need `--add-dir` so agy discovers `agent.md`.
+  const skipNativeMcpDir = !options.agent && supportsAgyHttpMcp(options.binaryVersion);
+  if (!skipNativeMcpDir && options.mcpDirectory && options.mcpDirectory !== options.cwd) {
     args.push("--add-dir", options.mcpDirectory);
   }
   if (options.agent) {
@@ -387,6 +401,7 @@ export function buildAcpChildEnvironment(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   readMacSystemProxy?: () => string,
+  options?: { binaryVersion?: string },
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env };
   const explicit = env.PI_ANTIGRAVITY_ACP_PROXY?.trim();
@@ -405,7 +420,9 @@ export function buildAcpChildEnvironment(
       env.https_proxy,
       env.all_proxy,
     ].some((val) => Boolean(val?.trim()));
-    if (!hasEnvProxy && platform === "darwin") {
+    // agy >= 1.5.25 natively reads macOS/Windows system proxy settings while
+    // honoring explicit env vars, NO_PROXY, and loopback bypasses.
+    if (!hasEnvProxy && platform === "darwin" && !supportsAgySystemProxy(options?.binaryVersion)) {
       try {
         const raw =
           readMacSystemProxy?.() ??
@@ -1549,6 +1566,32 @@ export class AgyAcpClient {
     );
   }
 
+  supportsHttpMcp(): boolean {
+    return Boolean(
+      this.#initResult?.agentCapabilities?.mcpCapabilities?.http ||
+        this.#initResult?.agentCapabilities?.mcp_capabilities?.http,
+    );
+  }
+
+  supportsAutoReview(): boolean {
+    return Boolean(this.#initResult?.agentCapabilities?._meta?.antigravity?.autoReview);
+  }
+
+  #buildSessionMeta(options: {
+    systemPromptAppend?: string;
+    eagerMcpServers?: string[];
+  }): Record<string, unknown> | undefined {
+    const antigravity: Record<string, unknown> = {};
+    if (options.systemPromptAppend && this.supportsSystemPromptAppend()) {
+      antigravity.systemPrompt = { append: options.systemPromptAppend };
+    }
+    const eager = options.eagerMcpServers?.map((s) => s.trim()).filter(Boolean);
+    if (eager?.length) {
+      antigravity.eagerMcpServers = eager;
+    }
+    return Object.keys(antigravity).length > 0 ? { antigravity } : undefined;
+  }
+
   getAuthMethods(): AcpAuthMethod[] {
     const raw = this.#initResult?.authMethods;
     if (!Array.isArray(raw)) return [];
@@ -1619,6 +1662,7 @@ export class AgyAcpClient {
       additionalDirectories?: string[];
       systemPromptAppend?: string;
       mcpServers?: AcpMcpHttpServer[];
+      eagerMcpServers?: string[];
     },
     signal?: AbortSignal,
   ): Promise<AcpNewSessionResponse> {
@@ -1630,13 +1674,8 @@ export class AgyAcpClient {
     if (options.additionalDirectories?.length && this.supportsAdditionalDirectories()) {
       params.additionalDirectories = options.additionalDirectories;
     }
-    if (options.systemPromptAppend && this.supportsSystemPromptAppend()) {
-      params._meta = {
-        antigravity: {
-          systemPrompt: { append: options.systemPromptAppend },
-        },
-      };
-    }
+    const meta = this.#buildSessionMeta(options);
+    if (meta) params._meta = meta;
     const raw = await this.request<Record<string, unknown>>("session/new", params, {
       timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
       signal,
@@ -1656,6 +1695,7 @@ export class AgyAcpClient {
       additionalDirectories?: string[];
       systemPromptAppend?: string;
       mcpServers?: AcpMcpHttpServer[];
+      eagerMcpServers?: string[];
     },
     signal?: AbortSignal,
   ): Promise<AcpSessionState> {
@@ -1668,13 +1708,8 @@ export class AgyAcpClient {
     if (options.additionalDirectories?.length && this.supportsAdditionalDirectories()) {
       params.additionalDirectories = options.additionalDirectories;
     }
-    if (options.systemPromptAppend && this.supportsSystemPromptAppend()) {
-      params._meta = {
-        antigravity: {
-          systemPrompt: { append: options.systemPromptAppend },
-        },
-      };
-    }
+    const meta = this.#buildSessionMeta(options);
+    if (meta) params._meta = meta;
     try {
       const raw = await this.request<Record<string, unknown>>("session/resume", params, {
         timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
@@ -1705,6 +1740,7 @@ export class AgyAcpClient {
       additionalDirectories?: string[];
       systemPromptAppend?: string;
       mcpServers?: AcpMcpHttpServer[];
+      eagerMcpServers?: string[];
     },
     signal?: AbortSignal,
   ): Promise<AcpNewSessionResponse> {
@@ -1720,13 +1756,8 @@ export class AgyAcpClient {
     if (options.additionalDirectories?.length && this.supportsAdditionalDirectories()) {
       params.additionalDirectories = options.additionalDirectories;
     }
-    if (options.systemPromptAppend && this.supportsSystemPromptAppend()) {
-      params._meta = {
-        antigravity: {
-          systemPrompt: { append: options.systemPromptAppend },
-        },
-      };
-    }
+    const meta = this.#buildSessionMeta(options);
+    if (meta) params._meta = meta;
     const raw = await this.request<Record<string, unknown>>("session/fork", params, {
       timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
       signal,

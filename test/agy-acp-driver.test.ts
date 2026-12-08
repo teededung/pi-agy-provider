@@ -33,6 +33,7 @@ import {
 } from "../lib/agy-acp-client.ts";
 import {
   AgyThoughtTracker,
+  LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS,
   UPSTREAM_STREAM_WAIT_WINDOW_MS,
   extractUsageFromStepPayload,
   formatAgyLiveRetryLine,
@@ -2472,8 +2473,9 @@ test("AgyThoughtTracker emits native-style retrying status and runtime scales st
   }
 });
 
-test("AgyThoughtTracker grants 630s upstream TTFB grace across post-tool steps and binds past >4 noisy cli logs", () => {
-  assert.equal(UPSTREAM_STREAM_WAIT_WINDOW_MS, 630_000);
+test("AgyThoughtTracker grants legacy 630s upstream TTFB grace across post-tool steps and binds past >4 noisy cli logs", () => {
+  assert.equal(UPSTREAM_STREAM_WAIT_WINDOW_MS, 330_000);
+  assert.equal(LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS, 630_000);
   const tmpDir = mkdtempSync(path.join(tmpdir(), "agy-post-tool-grace-"));
   try {
     const cid = "ba665661-fbda-4b54-949a-f2f892ba0496";
@@ -2502,6 +2504,7 @@ test("AgyThoughtTracker grants 630s upstream TTFB grace across post-tool steps a
     const tracker = new AgyThoughtTracker(undefined, tmpDir, {
       logDir: tmpDir,
       now: () => nowMs,
+      upstreamStreamWaitWindowMs: LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS,
     });
 
     // Binds active cli-*.log despite 6 newer unrelated logs and keeps upstream grace past 5m30s up to 10m30s (630s)

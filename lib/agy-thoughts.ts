@@ -23,6 +23,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gte, lt, valid } from "semver";
 import { resolveAgyEffectiveContextLimit } from "./footer.ts";
 import { cleanAgyCheckpointSummary } from "./agy-compaction.ts";
 import type { AgyActivity, AgyUsage } from "./reducer.ts";
@@ -56,11 +57,25 @@ export function minCompactionContextTokensForModel(modelId?: string): number {
 export const AGY_DEFAULT_MAX_RETRY_ATTEMPTS = 10;
 
 /**
- * Maximum silent TTFB / prefill window (`10m30s`) while awaiting upstream HTTP
- * headers or the first `PLANNER_RESPONSE` step — matches `agy 1.5.10`'s `10m0s`
- * stream idle timeout plus a 30s buffer so internal retries fire first.
+ * Maximum silent TTFB / prefill window (`5m30s`) while awaiting upstream HTTP
+ * headers or the first `PLANNER_RESPONSE` step — matches `agy 1.5.26`'s restored
+ * `5m0s` stream idle timeout plus a 30s buffer so internal retries fire first.
  */
-export const UPSTREAM_STREAM_WAIT_WINDOW_MS = 630_000;
+export const UPSTREAM_STREAM_WAIT_WINDOW_MS = 330_000;
+
+/**
+ * Legacy silent TTFB / prefill window (`10m30s`) for `agy 1.5.10–1.5.25`, which
+ * used a `10m0s` stream idle timeout.
+ */
+export const LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS = 630_000;
+
+export function resolveUpstreamStreamWaitWindowMs(binaryVersion?: string): number {
+  const sem = binaryVersion ? valid(binaryVersion) : null;
+  if (sem && gte(sem, "1.5.10") && lt(sem, "1.5.26")) {
+    return LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS;
+  }
+  return UPSTREAM_STREAM_WAIT_WINDOW_MS;
+}
 
 /**
  * Maximum `Retry-After` backoff tolerated per attempt (`4m`, matching `agy 1.5.10`'s
@@ -203,6 +218,8 @@ export interface AgyThoughtTrackerOptions {
    * observes accurate single-step context window tokens. Defaults to false.
    */
   emitStepUsage?: boolean;
+  /** Override silent upstream TTFB / stream idle wait ceiling (defaults to `UPSTREAM_STREAM_WAIT_WINDOW_MS`). */
+  upstreamStreamWaitWindowMs?: number;
 }
 
 function defaultConversationsDir(): string {
@@ -748,6 +765,7 @@ export class AgyThoughtTracker {
   #emittedRetrying = false;
   #emitThinkingDeltas = true;
   #emitStepUsage = false;
+  #upstreamStreamWaitWindowMs = UPSTREAM_STREAM_WAIT_WINDOW_MS;
   #minCompactionContextTokens = MIN_COMPACTION_CONTEXT_TOKENS;
   #checkpointDetailsByStepId = new Map<number, AgyCheckpointSummaryInfo>();
   #streamEmittedCheckpoints = new Set<number>();
@@ -764,6 +782,8 @@ export class AgyThoughtTracker {
     this.#now = options?.now ?? Date.now;
     this.#emitThinkingDeltas = options?.emitThinkingDeltas ?? true;
     this.#emitStepUsage = options?.emitStepUsage ?? false;
+    this.#upstreamStreamWaitWindowMs =
+      options?.upstreamStreamWaitWindowMs ?? UPSTREAM_STREAM_WAIT_WINDOW_MS;
     this.#createdAtMs = this.#now();
     if (conversationId) {
       this.#conversationId = conversationId;
@@ -1110,25 +1130,26 @@ export class AgyThoughtTracker {
   /**
    * True when `cli-*.log` / `acp-server-*.log` or SQLite step state shows an
    * upstream request or post-step planner call still awaiting its first SQLite
-   * planner step (TTFB / high-effort prefill, up to `agy 1.5.10`'s `10m0s` stream timeout).
+   * planner step (TTFB / high-effort prefill, up to the active agy stream idle timeout).
    */
   get isAwaitingUpstreamStream(): boolean {
     const nowMs = this.#now();
+    const waitWindowMs = this.#upstreamStreamWaitWindowMs;
     if (
       this.#activeStreamStartedAtMs !== undefined &&
-      nowMs - this.#activeStreamStartedAtMs < UPSTREAM_STREAM_WAIT_WINDOW_MS
+      nowMs - this.#activeStreamStartedAtMs < waitWindowMs
     ) {
       return true;
     }
     if (
       this.#awaitingUpstreamHeadersSinceMs !== undefined &&
-      nowMs - this.#awaitingUpstreamHeadersSinceMs < UPSTREAM_STREAM_WAIT_WINDOW_MS
+      nowMs - this.#awaitingUpstreamHeadersSinceMs < waitWindowMs
     ) {
       return true;
     }
     if (
       this.#awaitingPlannerSinceMs !== undefined &&
-      nowMs - this.#awaitingPlannerSinceMs < UPSTREAM_STREAM_WAIT_WINDOW_MS
+      nowMs - this.#awaitingPlannerSinceMs < waitWindowMs
     ) {
       return true;
     }
@@ -1720,7 +1741,7 @@ export class AgyThoughtTracker {
         if (
           isInitialReplay &&
           parsedMs !== undefined &&
-          nowMs - parsedMs > UPSTREAM_STREAM_WAIT_WINDOW_MS
+          nowMs - parsedMs > this.#upstreamStreamWaitWindowMs
         ) {
           continue;
         }

@@ -602,7 +602,75 @@ export async function deleteAgyConversationsForSessionFile(
 }
 
 /**
- * Sync a session title to all Antigravity conversations linked to a Pi session `.jsonl` file.
+ * Format an Antigravity conversation title from a Pi session name and its
+ * 1-based chronological sequence within that Pi session:
+ * - sequence 1: `"auto @hoiphuc"`
+ * - sequence 2+: `"auto @hoiphuc (2)"`, `"auto @hoiphuc (3)"`, ...
+ */
+export function formatAgyConversationTitle(baseTitle: string, sequence: number): string {
+  const normalized = baseTitle.replace(/[\r\n\t]+/g, " ").trim();
+  if (!normalized) return "";
+  return sequence > 1 ? `${normalized} (${sequence})` : normalized;
+}
+
+/**
+ * Determine the 1-based chronological sequence number of `conversationId` among
+ * all Antigravity conversations owned by `sessionId` in the given Pi session
+ * entries. If `conversationId` is brand new (not yet appended to `entries`), it
+ * receives `ownedCount + 1`.
+ */
+export function resolveAgyConversationSequence(
+  entries: readonly unknown[] | undefined,
+  sessionId: string | undefined,
+  conversationId: string,
+): number {
+  const target = conversationId.trim().toLowerCase();
+  if (!target || !Array.isArray(entries)) return 1;
+  const normalizedSessionId = sessionId?.trim() || undefined;
+  const ownedIds: string[] = [];
+  const ownedSet = new Set<string>();
+  const unscopedIds: string[] = [];
+  const unscopedSet = new Set<string>();
+  let sawScopedEntry = false;
+
+  for (const rawEntry of entries) {
+    const parsed = record(rawEntry);
+    if (!parsed) continue;
+    if (
+      parsed.type !== "custom" ||
+      (parsed.customType !== "pi-agy-conversation-state" &&
+        parsed.customType !== "pi-antigravity-conversation-state")
+    ) {
+      continue;
+    }
+    const data = record(parsed.data);
+    const cid = typeof data?.conversationId === "string" ? data.conversationId.trim().toLowerCase() : "";
+    if (!cid || !/^[0-9a-f-]{36}$/i.test(cid)) continue;
+    const entrySessionId =
+      typeof data?.sessionId === "string" && data.sessionId.trim() ? data.sessionId.trim() : undefined;
+    if (entrySessionId) {
+      sawScopedEntry = true;
+      if (!normalizedSessionId || entrySessionId === normalizedSessionId) {
+        if (!ownedSet.has(cid)) {
+          ownedSet.add(cid);
+          ownedIds.push(cid);
+        }
+      }
+    } else if (!unscopedSet.has(cid)) {
+      unscopedSet.add(cid);
+      unscopedIds.push(cid);
+    }
+  }
+
+  const list = ownedIds.length > 0 || sawScopedEntry ? ownedIds : unscopedIds;
+  const existingIndex = list.indexOf(target);
+  return existingIndex >= 0 ? existingIndex + 1 : list.length + 1;
+}
+
+/**
+ * Sync a session title to all Antigravity conversations linked to a Pi session `.jsonl` file,
+ * numbering subsequent conversations (`Title`, `Title (2)`, `Title (3)`, ...) when a single
+ * Pi session spans multiple native `agy` conversations.
  */
 export async function renameAgyConversationsForSessionFile(
   sessionFilePath: string | undefined,
@@ -612,8 +680,10 @@ export async function renameAgyConversationsForSessionFile(
   const normalized = title.replace(/[\r\n\t]+/g, " ").trim();
   if (!normalized) return [];
   const ids = extractAgyConversationIdsFromSessionFile(sessionFilePath);
-  for (const id of ids) {
-    if (await syncAgyConversationTitle(id, normalized, homeDirectory)) {
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = ids[i]!;
+    const effectiveTitle = formatAgyConversationTitle(normalized, i + 1);
+    if (await syncAgyConversationTitle(id, effectiveTitle, homeDirectory)) {
       detachAgyConversationBridgeMetadata(id, homeDirectory);
     }
   }
@@ -627,7 +697,7 @@ function isBridgeWorkspaceUri(uri: string): boolean {
   return uri.includes("/antigravity/bridges/");
 }
 
-function isPiToolsAgentName(name: unknown): name is string {
+export function isPiToolsAgentName(name: unknown): name is string {
   return typeof name === "string" && name.startsWith("pi-tools-");
 }
 

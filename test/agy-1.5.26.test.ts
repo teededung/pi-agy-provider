@@ -1,0 +1,556 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+import {
+  AgyAcpClient,
+  buildAcpAgyArgs,
+  buildAcpChildEnvironment,
+} from "../lib/agy-acp-client.ts";
+import { AgyAcpDriverSession, isBridgedToolName } from "../lib/agy-acp-driver.ts";
+import {
+  RECOMMENDED_AGY_VERSION,
+  supportsAgyHttpMcp,
+  supportsAgySystemProxy,
+} from "../lib/agy-diagnostics.ts";
+import {
+  AgyThoughtTracker,
+  LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS,
+  resolveUpstreamStreamWaitWindowMs,
+  UPSTREAM_STREAM_WAIT_WINDOW_MS,
+} from "../lib/agy-thoughts.ts";
+import { AgyPiBridge } from "../lib/bridge.ts";
+import {
+  formatAgyConversationTitle,
+  renameAgyConversationsForSessionFile,
+  resolveAgyConversationSequence,
+} from "../lib/conversation-metadata.ts";
+import {
+  AGY_CONVERSATION_STATE_ENTRY,
+  forkableAgyConversation,
+  restorableAgyConversation,
+} from "../lib/conversation-state.ts";
+import { createPrivateMcpConfig } from "../lib/mcp-config.ts";
+import { extractBridgedToolSummary } from "../lib/tool-summary.ts";
+
+function createHttpMcpFakeAcpSpawn() {
+  const rpcLog: Array<{ method: string; params: any }> = [];
+  const spawnArgsLog: string[][] = [];
+
+  const spawnOverride = (_cmd: string, args: string[]) => {
+    spawnArgsLog.push([...args]);
+    const child = new EventEmitter() as any;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = stderr;
+    child.pid = 42424;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.kill = () => {
+      if (!child.killed) {
+        child.killed = true;
+        child.exitCode = 0;
+        queueMicrotask(() => child.emit("close", 0, null));
+      }
+      return true;
+    };
+
+    let buf = "";
+    stdin.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        rpcLog.push({ method: msg.method, params: msg.params });
+        const reply = (result: unknown) =>
+          stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+
+        if (msg.method === "initialize") {
+          reply({
+            protocolVersion: 1,
+            agentCapabilities: {
+              loadSession: true,
+              promptCapabilities: { image: true },
+              sessionCapabilities: {
+                resume: {},
+                close: {},
+                fork: {},
+                additionalDirectories: {},
+              },
+              mcpCapabilities: { http: true },
+              auth: { logout: {} },
+              _meta: { antigravity: { tier: true, systemPrompt: { append: true }, autoReview: true } },
+            },
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.26" },
+            authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+          });
+        } else if (msg.method === "session/new") {
+          reply({
+            sessionId: "11111111-1111-4111-8111-111111111526",
+            models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+          });
+        } else if (msg.method === "session/prompt") {
+          stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: msg.params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                },
+              },
+            }) + "\n",
+          );
+          reply({ stopReason: "end_turn" });
+        } else if (msg.method === "session/close") {
+          reply({});
+        } else if (msg.id !== undefined) {
+          reply({});
+        }
+      }
+    });
+
+    return child;
+  };
+
+  return { rpcLog, spawnArgsLog, spawnOverride };
+}
+
+test("agy 1.5.26: diagnostics version gates and RECOMMENDED_AGY_VERSION", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.26");
+  assert.equal(supportsAgySystemProxy("1.5.24"), false);
+  assert.equal(supportsAgySystemProxy("1.5.25"), true);
+  assert.equal(supportsAgySystemProxy("1.5.26"), true);
+  assert.equal(supportsAgyHttpMcp("1.5.25"), false);
+  assert.equal(supportsAgyHttpMcp("1.5.26"), true);
+  assert.equal(supportsAgyHttpMcp(undefined), false);
+});
+
+test("agy 1.5.26: AgyPiBridge tools/list marks core EAGER_PI_BRIDGE_TOOLS with _meta['antigravity/alwaysLoad'] and keeps non-core tools lazy", async (t) => {
+  const bridge = new AgyPiBridge("pi-test12345678");
+  bridge.requireToken("tok-1526");
+  bridge.setToolSource(() => [
+    { name: "read", description: "Read file", parameters: { type: "object", properties: {} } },
+    { name: "codemode", description: "Batch script", parameters: { type: "object", properties: {} } },
+    { name: "huge_third_party_tool", description: "Heavy MCP tool", parameters: { type: "object", properties: {} } },
+  ]);
+  bridge.setDynamicTools([
+    {
+      name: "activate_skill",
+      description: "Activate skill",
+      parameters: { type: "object", properties: {} },
+      handler: async () => ({ content: "ok", isError: false }),
+    },
+  ]);
+  bridge.refreshTools();
+  await bridge.start();
+  t.after(() => bridge.close());
+
+  const resp = await fetch(bridge.url!, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-pi-bridge-token": "tok-1526",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  assert.equal(resp.status, 200);
+  const payload = (await resp.json()) as {
+    result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+  };
+  const byName = new Map(payload.result.tools.map((tool) => [tool.name, tool]));
+  assert.deepEqual(byName.get("pi__read")?._meta, { "antigravity/alwaysLoad": true });
+  assert.deepEqual(byName.get("pi__codemode")?._meta, { "antigravity/alwaysLoad": true });
+  assert.equal(byName.get("pi__huge_third_party_tool")?._meta, undefined);
+  assert.equal(byName.get("pi__activate_skill")?._meta, undefined);
+});
+
+test("agy 1.5.26: AgyAcpClient parses mcpCapabilities.http + autoReview and passes eagerMcpServers in _meta", async () => {
+  const toServer = new PassThrough();
+  const fromServer = new PassThrough();
+  const seen: Array<{ method: string; params: any }> = [];
+  let buf = "";
+  toServer.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl: number;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const req = JSON.parse(line);
+      seen.push({ method: req.method, params: req.params });
+      if (req.method === "initialize") {
+        fromServer.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: {
+                mcpCapabilities: { http: true },
+                sessionCapabilities: { resume: {}, close: {}, fork: {}, additionalDirectories: {} },
+                auth: { logout: {} },
+                _meta: { antigravity: { tier: true, systemPrompt: { append: true }, autoReview: true } },
+              },
+            },
+          }) + "\n",
+        );
+      } else if (req.method === "session/new") {
+        fromServer.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { sessionId: "11111111-1111-4111-8111-111111111111" },
+          }) + "\n",
+        );
+      }
+    }
+  });
+
+  const client = new AgyAcpClient({ stdin: toServer, stdout: fromServer });
+  await client.initialize();
+  assert.equal(client.supportsHttpMcp(), true);
+  assert.equal(client.supportsAutoReview(), true);
+
+  await client.newSession({
+    cwd: "/repo",
+    systemPromptAppend: "extra",
+    eagerMcpServers: ["pi-abc123456789"],
+  });
+  const newCall = seen.find((c) => c.method === "session/new");
+  assert.deepEqual(newCall?.params._meta, {
+    antigravity: {
+      systemPrompt: { append: "extra" },
+      eagerMcpServers: ["pi-abc123456789"],
+    },
+  });
+  toServer.end();
+  fromServer.end();
+});
+
+test("agy 1.5.26: buildAcpAgyArgs and AgyAcpDriverSession deduplicate MCP bridge in native and pi-tools modes when httpMcp is supported", async (t) => {
+  // Spawn args: native mode on >= 1.5.26 omits --add-dir mcpDirectory; pi-tools keeps it; < 1.5.26 keeps it.
+  assert.deepEqual(
+    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: "/bridge", binaryVersion: "1.5.26" }),
+    ["acp", "--add-dir", "/repo"],
+  );
+  assert.deepEqual(
+    buildAcpAgyArgs({
+      cwd: "/repo",
+      mcpDirectory: "/bridge",
+      agent: "pi-tools-123-abc",
+      binaryVersion: "1.5.26",
+    }),
+    ["acp", "--add-dir", "/repo", "--add-dir", "/bridge", "--agent", "pi-tools-123-abc"],
+  );
+  assert.deepEqual(
+    buildAcpAgyArgs({ cwd: "/repo", mcpDirectory: "/bridge", binaryVersion: "1.5.25" }),
+    ["acp", "--add-dir", "/repo", "--add-dir", "/bridge"],
+  );
+
+  const mcpCfg = createPrivateMcpConfig();
+  t.after(() => mcpCfg.remove());
+  await mcpCfg.write("http://127.0.0.1:55555/mcp", "tok-bridge");
+
+  // Pi-tools mode on 1.5.26: keeps additionalDirectories for agent.md, sends mcpServers: [] to avoid duplicate/rename collision
+  const fakePi = createHttpMcpFakeAcpSpawn();
+  const piDriver = new AgyAcpDriverSession();
+  t.after(() => piDriver.close("shutdown"));
+  await piDriver.run({
+    prompt: "hello",
+    model: "gemini-4-neon",
+    effort: "high",
+    cwd: "/repo",
+    agent: "pi-tools-123-abc",
+    mcpDirectory: mcpCfg.directory,
+    spawnOverride: fakePi.spawnOverride,
+  });
+  const piNew = fakePi.rpcLog.find((c) => c.method === "session/new")!;
+  assert.deepEqual(piNew.params.mcpServers, []);
+  assert.deepEqual(piNew.params.additionalDirectories, [mcpCfg.directory]);
+  assert.deepEqual(piDriver.snapshot().acpCapabilities, {
+    httpMcp: true,
+    autoReview: true,
+    sessionFork: true,
+    logout: true,
+  });
+
+  // Native mode on 1.5.26: sends mcpServers over ACP and omits mcpDirectory from additionalDirectories
+  const fakeNative = createHttpMcpFakeAcpSpawn();
+  const nativeDriver = new AgyAcpDriverSession();
+  t.after(() => nativeDriver.close("shutdown"));
+  await nativeDriver.run({
+    prompt: "hello native",
+    model: "gemini-4-neon",
+    effort: "high",
+    cwd: "/repo",
+    mcpDirectory: mcpCfg.directory,
+    spawnOverride: fakeNative.spawnOverride,
+  });
+  const nativeNew = fakeNative.rpcLog.find((c) => c.method === "session/new")!;
+  assert.equal(nativeNew.params.mcpServers.length, 1);
+  assert.equal(nativeNew.params.mcpServers[0].name, mcpCfg.serverName);
+  assert.equal(nativeNew.params.additionalDirectories, undefined);
+});
+
+test("agy 1.5.26: buildAcpChildEnvironment skips macOS scutil proxy probe on agy >= 1.5.25", () => {
+  let scutilCalled = false;
+  const env1526 = buildAcpChildEnvironment(
+    {},
+    "darwin",
+    () => {
+      scutilCalled = true;
+      return "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 8888\n";
+    },
+    { binaryVersion: "1.5.26" },
+  );
+  assert.equal(scutilCalled, false);
+  assert.equal(env1526.HTTP_PROXY, undefined);
+  assert.equal(env1526.NO_PROXY, "localhost,127.0.0.1,::1");
+
+  const env1524 = buildAcpChildEnvironment(
+    {},
+    "darwin",
+    () => {
+      scutilCalled = true;
+      return "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 8888\n";
+    },
+    { binaryVersion: "1.5.24" },
+  );
+  assert.equal(scutilCalled, true);
+  assert.equal(env1524.HTTP_PROXY, "http://127.0.0.1:8888");
+});
+
+test("agy 1.5.26: bridged tool detection and toolSummary matching survive renamed MCP server names with underscores", () => {
+  assert.equal(isBridgedToolName("mcp_pi-abc123456789_pi__read"), true);
+  assert.equal(isBridgedToolName("mcp_acp_pi-abc123456789_pi__read"), true);
+  assert.equal(isBridgedToolName("mcp_pi_abc123_2_pi__bash"), true);
+
+  const serverName = "pi-abc123456789";
+  const fromRenamedDirect = extractBridgedToolSummary(
+    {
+      name: `mcp_acp_${serverName}_pi__read`,
+      args: { path: "a.ts", toolSummary: "Read a.ts" },
+    },
+    serverName,
+  );
+  assert.equal(fromRenamedDirect?.tool, "read");
+  assert.equal(fromRenamedDirect?.summary, "Read a.ts");
+
+  const fromRenamedLazy = extractBridgedToolSummary(
+    {
+      name: "call_mcp_tool",
+      args: {
+        ServerName: `acp_${serverName}`,
+        ToolName: "pi__read",
+        Arguments: { path: "a.ts" },
+        toolSummary: "Read a.ts via lazy call",
+      },
+    },
+    serverName,
+  );
+  assert.equal(fromRenamedLazy?.tool, "read");
+  assert.equal(fromRenamedLazy?.summary, "Read a.ts via lazy call");
+});
+
+test("agy 1.5.26: UPSTREAM_STREAM_WAIT_WINDOW_MS restores 5m30s (330s) default while retaining 630s for 1.5.10-1.5.25", () => {
+  assert.equal(UPSTREAM_STREAM_WAIT_WINDOW_MS, 330_000);
+  assert.equal(LEGACY_UPSTREAM_STREAM_WAIT_WINDOW_MS, 630_000);
+  assert.equal(resolveUpstreamStreamWaitWindowMs("1.5.26"), 330_000);
+  assert.equal(resolveUpstreamStreamWaitWindowMs("1.5.25"), 630_000);
+  assert.equal(resolveUpstreamStreamWaitWindowMs("1.5.10"), 630_000);
+  assert.equal(resolveUpstreamStreamWaitWindowMs(undefined), 330_000);
+
+  const tmpDir = mkdtempSync(path.join(tmpdir(), "agy-1526-window-"));
+  try {
+    const cid = "ba665661-fbda-4b54-949a-f2f892ba1526";
+    const db = new DatabaseSync(path.join(tmpDir, `${cid}.db`));
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)");
+    db.close();
+    const logPath = path.join(tmpDir, "cli-20261208_100000.log");
+    writeFileSync(
+      logPath,
+      `I1208 10:00:00.000000 100 conversation_manager.go:933] Sending user message to conversation ${cid} (items=1, media=0)\n`,
+      "utf8",
+    );
+
+    let nowMs = new Date(2026, 11, 8, 10, 0, 1, 0).getTime();
+    const tracker = new AgyThoughtTracker(undefined, tmpDir, {
+      logDir: tmpDir,
+      now: () => nowMs,
+      upstreamStreamWaitWindowMs: resolveUpstreamStreamWaitWindowMs("1.5.26"),
+    });
+    tracker.sync(cid, () => {});
+    assert.equal(tracker.isAwaitingUpstreamStream, true);
+    nowMs = new Date(2026, 11, 8, 10, 5, 20, 0).getTime(); // +320s (< 330s)
+    assert.equal(tracker.isAwaitingUpstreamStream, true);
+    nowMs = new Date(2026, 11, 8, 10, 5, 35, 0).getTime(); // +335s (> 330s)
+    assert.equal(tracker.isAwaitingUpstreamStream, false);
+    tracker.close();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("conversation restore: preserves agy conversation across same-provider antigravity model_change and still rejects cross-provider switches", () => {
+  const sessionId = "sess-hoiphuc";
+  const cwd = "/repo";
+  const marker = {
+    type: "custom",
+    customType: AGY_CONVERSATION_STATE_ENTRY,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId,
+      conversationId: "8ab421d0-172e-48e1-b21b-6e08ed432265",
+      cwd,
+      modelId: "gemini-4-carbon",
+      toolMode: "pi",
+      bridgeServer: "pi-oldbridge123",
+      turns: 24,
+      usage: { input_tokens: 100, output_tokens: 50 },
+      contextTokens: 326_538,
+    },
+  };
+
+  // Same-provider switch (Carbon -> Neon + thinking_level_change + system inventory msg) must restore!
+  const sameProviderBranch = [
+    { type: "message", message: { role: "user", content: "hi" } },
+    marker,
+    { type: "model_change", provider: "antigravity", modelId: "gemini-4-neon" },
+    { type: "thinking_level_change", thinkingLevel: "xhigh" },
+    { type: "message", message: { role: "system", content: "" } },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+
+  assert.equal(
+    restorableAgyConversation(sameProviderBranch, sessionId, cwd, "pi", "pi-newbridge456")
+      ?.conversationId,
+    "8ab421d0-172e-48e1-b21b-6e08ed432265",
+  );
+  assert.equal(
+    forkableAgyConversation(sameProviderBranch, "forked-sess", cwd, "pi", "pi-newbridge456")
+      ?.conversationId,
+    "8ab421d0-172e-48e1-b21b-6e08ed432265",
+  );
+
+  // Cross-provider switch (antigravity -> kiro) or unknown provider must NOT restore.
+  const crossProviderBranch = [
+    marker,
+    { type: "model_change", provider: "kiro", modelId: "claude-opus-5-5" },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(crossProviderBranch, sessionId, cwd, "pi", "pi-newbridge456"),
+    undefined,
+  );
+
+  const missingProviderBranch = [
+    marker,
+    { type: "model_change", modelId: "unknown-model" },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(missingProviderBranch, sessionId, cwd, "pi", "pi-newbridge456"),
+    undefined,
+  );
+});
+
+test("conversation titles: formatAgyConversationTitle, resolveAgyConversationSequence, and renameAgyConversationsForSessionFile number duplicate conversations cleanly", async () => {
+  assert.equal(formatAgyConversationTitle("auto @hoiphuc", 1), "auto @hoiphuc");
+  assert.equal(formatAgyConversationTitle("auto @hoiphuc", 2), "auto @hoiphuc (2)");
+  assert.equal(formatAgyConversationTitle("auto @hoiphuc", 3), "auto @hoiphuc (3)");
+
+  const sessionId = "sess-main";
+  const c1 = "11111111-1111-4111-8111-111111111111";
+  const c2 = "22222222-2222-4222-8222-222222222222";
+  const c3 = "33333333-3333-4333-8333-333333333333";
+  const parentConv = "99999999-9999-4999-8999-999999999999";
+
+  const entries = [
+    // Forked parent session's entry must be ignored for child sequence numbering.
+    {
+      type: "custom",
+      customType: AGY_CONVERSATION_STATE_ENTRY,
+      data: { version: 1, kind: "conversation", sessionId: "sess-parent", conversationId: parentConv },
+    },
+    {
+      type: "custom",
+      customType: AGY_CONVERSATION_STATE_ENTRY,
+      data: { version: 1, kind: "conversation", sessionId, conversationId: c1 },
+    },
+    {
+      type: "custom",
+      customType: AGY_CONVERSATION_STATE_ENTRY,
+      data: { version: 1, kind: "conversation", sessionId, conversationId: c1 },
+    },
+    {
+      type: "custom",
+      customType: AGY_CONVERSATION_STATE_ENTRY,
+      data: { version: 1, kind: "conversation", sessionId, conversationId: c2 },
+    },
+  ];
+  assert.equal(resolveAgyConversationSequence([], sessionId, c1), 1);
+  assert.equal(resolveAgyConversationSequence(entries, sessionId, c1), 1);
+  assert.equal(resolveAgyConversationSequence(entries, sessionId, c2), 2);
+  // Brand-new conversationId not yet appended to entries gets next sequence (3).
+  assert.equal(resolveAgyConversationSequence(entries, sessionId, c3), 3);
+
+  // Verify renameAgyConversationsForSessionFile writes numbered titles to annotations + summaries DB.
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agy-numbered-rename-"));
+  try {
+    const agyBase = path.join(fakeHome, ".gemini", "antigravity-cli");
+    const annotationsDir = path.join(agyBase, "annotations");
+    const convsDir = path.join(agyBase, "conversations");
+    const sessionPath = path.join(fakeHome, "session.jsonl");
+    const { mkdirSync, readFileSync } = await import("node:fs");
+    mkdirSync(annotationsDir, { recursive: true });
+    mkdirSync(convsDir, { recursive: true });
+
+    for (const cid of [c1, c2, c3]) {
+      writeFileSync(path.join(convsDir, `${cid}.db`), "");
+      writeFileSync(path.join(annotationsDir, `${cid}.pbtxt`), `title:"old"\n`);
+    }
+    const summariesDb = new DatabaseSync(path.join(agyBase, "conversation_summaries.db"));
+    summariesDb.exec(
+      "CREATE TABLE conversation_summaries (cascade_id TEXT PRIMARY KEY, summary TEXT, updated_at INTEGER)",
+    );
+    for (const cid of [c1, c2, c3]) {
+      summariesDb
+        .prepare("INSERT INTO conversation_summaries (cascade_id, summary, updated_at) VALUES (?, ?, ?)")
+        .run(cid, "old", 1);
+    }
+    summariesDb.close();
+
+    writeFileSync(
+      sessionPath,
+      [
+        JSON.stringify({ type: "session", id: sessionId }),
+        ...entries.map((e) => JSON.stringify(e)),
+        JSON.stringify({
+          type: "custom",
+          customType: AGY_CONVERSATION_STATE_ENTRY,
+          data: { version: 1, kind: "conversation", sessionId, conversationId: c3 },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const renamed = await renameAgyConversationsForSessionFile(sessionPath, "auto @hoiphuc", fakeHome);
+    assert.deepEqual(renamed, [c1, c2, c3]);
+    assert.match(readFileSync(path.join(annotationsDir, `${c1}.pbtxt`), "utf8"), /title:"auto @hoiphuc"/);
+    assert.match(readFileSync(path.join(annotationsDir, `${c2}.pbtxt`), "utf8"), /title:"auto @hoiphuc \(2\)"/);
+    assert.match(readFileSync(path.join(annotationsDir, `${c3}.pbtxt`), "utf8"), /title:"auto @hoiphuc \(3\)"/);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

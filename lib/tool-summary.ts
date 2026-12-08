@@ -74,7 +74,11 @@ export function extractBridgedToolSummary(
   const cleanName = activity.name.replace(/^Run\s+/i, "").trim();
   const topArgs = activity.args ?? {};
 
-  if (cleanName === "call_mcp_tool" && topArgs.ServerName === serverName) {
+  if (
+    cleanName === "call_mcp_tool" &&
+    typeof topArgs.ServerName === "string" &&
+    (topArgs.ServerName === serverName || topArgs.ServerName.includes(serverName))
+  ) {
     const rawToolName = typeof topArgs.ToolName === "string" ? topArgs.ToolName.trim() : "";
     const tool = rawToolName.startsWith(BRIDGE_TOOL_PREFIX)
       ? rawToolName.slice(BRIDGE_TOOL_PREFIX.length)
@@ -109,6 +113,13 @@ export function extractBridgedToolSummary(
     if (cleanName.startsWith(prefix)) {
       tool = cleanName.slice(prefix.length);
       break;
+    }
+  }
+  if (!tool && cleanName.startsWith("mcp_") && cleanName.includes(serverName)) {
+    const marker = `_${BRIDGE_TOOL_PREFIX}`;
+    const idx = cleanName.indexOf(marker);
+    if (idx !== -1 && cleanName.slice(4, idx).includes(serverName)) {
+      tool = cleanName.slice(idx + marker.length);
     }
   }
   if (!tool) return undefined;

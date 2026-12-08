@@ -61,9 +61,10 @@ import {
   type AgyRecycleCause,
   type AgyTurnExecutor,
 } from "./agy-driver.ts";
-import { AgyThoughtTracker } from "./agy-thoughts.ts";
+import { AgyThoughtTracker, resolveUpstreamStreamWaitWindowMs } from "./agy-thoughts.ts";
 import {
   detachAgyConversationBridgeMetadata,
+  isPiToolsAgentName,
   prepareAgyConversationBridgeMetadata,
 } from "./conversation-metadata.ts";
 import type { AgyFinishedReason } from "./events.ts";
@@ -152,12 +153,12 @@ export interface AgyAcpDriverSessionOptions {
   cancelGraceMs?: number;
 }
 
-function isBridgedToolName(name: string): boolean {
+export function isBridgedToolName(name: string): boolean {
   const clean = name.replace(/^Run\s+/i, "");
   return (
     clean === "call_mcp_tool" ||
     /^pi__[A-Za-z0-9_]+$/.test(clean) ||
-    /^mcp_[^_]+_pi__/.test(clean) ||
+    /^mcp_[A-Za-z0-9._-]+_pi__/.test(clean) ||
     /\/pi__[A-Za-z0-9_]+$/.test(clean)
   );
 }
@@ -237,6 +238,14 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
       return this.#legacyDriver.snapshot();
     }
     const authMethods = this.#client?.getAuthMethods();
+    const acpCapabilities = this.#client
+      ? {
+          httpMcp: this.#client.supportsHttpMcp(),
+          autoReview: this.#client.supportsAutoReview(),
+          sessionFork: this.#client.supportsSessionFork(),
+          logout: this.#client.supportsLogout(),
+        }
+      : undefined;
     return {
       mode: "acp",
       state: this.#state,
@@ -256,6 +265,7 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
       ...(this.#lastQuota ? { acpQuota: { ...this.#lastQuota } } : {}),
       ...(this.#discoveredModels?.length ? { discoveredModels: [...this.#discoveredModels] } : {}),
       ...(authMethods?.length ? { authMethods: [...authMethods] } : {}),
+      ...(acpCapabilities ? { acpCapabilities } : {}),
     };
   }
 
@@ -526,6 +536,7 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
         ...(request.model ? { modelId: request.model } : {}),
         emitThinkingDeltas: false,
         emitStepUsage: true,
+        upstreamStreamWaitWindowMs: resolveUpstreamStreamWaitWindowMs(binaryVersion),
       },
     );
 
@@ -632,12 +643,15 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
       cwd: config.cwd,
       mcpDirectory: config.mcpDirectory,
       agent: config.agent,
+      binaryVersion: config.binaryVersion,
     });
     const runSpawn = spawnOverride ?? spawn;
     const rawChild = runSpawn(config.binary, args, {
       cwd: config.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAcpChildEnvironment(process.env),
+      env: buildAcpChildEnvironment(process.env, process.platform, undefined, {
+        binaryVersion: config.binaryVersion,
+      }),
       detached: process.platform !== "win32",
     });
     if (!rawChild.stdin || !rawChild.stdout || !rawChild.stderr) {
@@ -1209,14 +1223,33 @@ async function awaitTurnExecution(
   turn.settleError = (err) => rejectInterrupt(err);
 
   const cwd = request.cwd ?? process.cwd();
-  const additionalDirectories =
-    request.mcpDirectory && request.mcpDirectory !== cwd ? [request.mcpDirectory] : undefined;
-  const mcpServers = readAcpMcpServersFromDirectory(request.mcpDirectory);
-  const mcpFingerprint = JSON.stringify(mcpServers);
+  const isPiToolsAgent = isPiToolsAgentName(request.agent);
 
   let sessionId = request.conversationId;
   try {
     await Promise.race([client.initialize(request.signal), interrupted]);
+
+    // On agy >= 1.5.26 (`mcpCapabilities.http: true`), avoid registering the same
+    // Pi bridge server twice (which causes 1.5.26 to rename the colliding client
+    // server):
+    // - In `pi` tools mode, `agent.md` already declares the bridge with eager tools;
+    //   keep `additionalDirectories` for agent discovery and pass `mcpServers: []`.
+    // - In `native` mode, deliver the bridge purely via ACP `mcpServers` (whose
+    //   core tools opt into eager loading via `_meta["antigravity/alwaysLoad"]`)
+    //   and omit `mcpDirectory` from `additionalDirectories` to avoid colliding
+    //   with `.agents/mcp_config.json`.
+    const httpMcp = client.supportsHttpMcp();
+    const additionalDirectories =
+      request.mcpDirectory &&
+      request.mcpDirectory !== cwd &&
+      !(httpMcp && !isPiToolsAgent)
+        ? [request.mcpDirectory]
+        : undefined;
+    const mcpServers =
+      httpMcp && isPiToolsAgent
+        ? []
+        : readAcpMcpServersFromDirectory(request.mcpDirectory);
+    const mcpFingerprint = JSON.stringify(mcpServers);
 
     if (sessionId) {
       const existing = hooks.openSessions.get(sessionId);

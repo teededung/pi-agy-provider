@@ -84,8 +84,14 @@ function isContextChangingEntry(candidate: SessionEntry): boolean {
     // They are configuration/inventory updates, not conversation turns, and do not invalidate the native agy conversation.
     return role !== "system";
   }
+  if (candidate.type === "model_change") {
+    // Switching models within the `antigravity` provider (e.g. Carbon -> Neon)
+    // stays on the same mutable agy conversation (`configureSession` / `--model`).
+    // Only switches to another provider (or unknown provider) invalidate the tip.
+    const provider = (candidate as { provider?: unknown }).provider;
+    return provider !== "antigravity";
+  }
   return (
-    candidate.type === "model_change" ||
     candidate.type === "compaction" ||
     candidate.type === "branch_summary" ||
     candidate.type === "custom_message" ||
