@@ -38,6 +38,7 @@ import {
 import {
   AGY_CONVERSATION_STATE_ENTRY,
   forkableAgyConversation,
+  needsAgyStateReanchor,
   restorableAgyConversation,
 } from "../lib/conversation-state.ts";
 import { createPrivateMcpConfig } from "../lib/mcp-config.ts";
@@ -499,6 +500,133 @@ test("conversation restore: preserves agy conversation across same-provider anti
     restorableAgyConversation(missingProviderBranch, sessionId, cwd, "pi", "pi-newbridge456"),
     undefined,
   );
+});
+
+test("conversation restore: preserves agy conversation across aborted/errored turns on /reload and triggers tip re-anchor", () => {
+  const sessionId = "sess-job3";
+  const cwd = "/repo";
+  const cid = "907ab1f0-f474-41cc-9623-b23ea2ff4118";
+  const marker = {
+    type: "custom",
+    customType: AGY_CONVERSATION_STATE_ENTRY,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId,
+      conversationId: cid,
+      cwd,
+      modelId: "gemini-4-neon",
+      toolMode: "pi",
+      bridgeServer: "pi-oldbridge123",
+      turns: 7,
+      usage: { input_tokens: 3904, output_tokens: 2624 },
+      contextTokens: 302_756,
+    },
+  };
+
+  // Exact `job3` scenario: user sent "continue", hit Esc (`aborted`), then ran `/reload`.
+  const abortedBranch = [
+    { type: "message", message: { role: "user", content: "earlier" } },
+    marker,
+    { type: "message", message: { role: "user", content: "continue" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "antigravity", stopReason: "aborted", content: [] },
+    },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(abortedBranch, sessionId, cwd, "pi", "pi-newbridge456")
+      ?.conversationId,
+    cid,
+  );
+  assert.equal(needsAgyStateReanchor(abortedBranch), true);
+  assert.equal(needsAgyStateReanchor(abortedBranch, cid), true);
+  assert.equal(needsAgyStateReanchor(abortedBranch, "00000000-0000-4000-8000-000000000000"), false);
+
+  // Mid-tool aborted antigravity turn must also restore cleanly.
+  const midToolAbortedBranch = [
+    marker,
+    { type: "message", message: { role: "user", content: "fix" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "antigravity", stopReason: "toolUse", content: [] },
+    },
+    { type: "message", message: { role: "toolResult", content: "ok" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "antigravity", stopReason: "aborted", content: [] },
+    },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(midToolAbortedBranch, sessionId, cwd, "pi", "pi-newbridge456")
+      ?.conversationId,
+    cid,
+  );
+
+  // Errored antigravity turn (e.g. 503 No capacity) before /reload must also restore.
+  const erroredBranch = [
+    marker,
+    { type: "message", message: { role: "user", content: "retry" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "antigravity", stopReason: "error", content: [] },
+    },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(erroredBranch, sessionId, cwd, "pi", "pi-newbridge456")
+      ?.conversationId,
+    cid,
+  );
+
+  // Marker already at tip (only harmless thinking_level_change after it) does NOT need re-anchor.
+  const cleanTipBranch = [
+    marker,
+    { type: "thinking_level_change", thinkingLevel: "high" },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(needsAgyStateReanchor(cleanTipBranch), false);
+
+  // Negative cases: MUST STILL REJECT
+  // 1. Dangling user message with no antigravity assistant entry
+  const danglingUser = [
+    marker,
+    { type: "message", message: { role: "user", content: "never sent" } },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(danglingUser, sessionId, cwd, "pi", "pi-newbridge456"),
+    undefined,
+  );
+  assert.equal(needsAgyStateReanchor(danglingUser, cid), false);
+
+  // 2. Non-antigravity aborted/completed turn (e.g. Grok / xai-oauth)
+  const otherProviderTurn = [
+    marker,
+    { type: "message", message: { role: "user", content: "ask grok" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "xai-oauth", stopReason: "aborted", content: [] },
+    },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(otherProviderTurn, sessionId, cwd, "pi", "pi-newbridge456"),
+    undefined,
+  );
+  assert.equal(needsAgyStateReanchor(otherProviderTurn, cid), false);
+
+  // 3. Compaction followed by aborted turn must NOT resurrect pre-compaction conversation
+  const compactedThenAborted = [
+    marker,
+    { type: "compaction", tokensBefore: 300_000, summary: "summary" },
+    { type: "message", message: { role: "user", content: "after compact" } },
+    {
+      type: "message",
+      message: { role: "assistant", provider: "antigravity", stopReason: "aborted", content: [] },
+    },
+  ] as unknown as Parameters<typeof restorableAgyConversation>[0];
+  assert.equal(
+    restorableAgyConversation(compactedThenAborted, sessionId, cwd, "pi", "pi-newbridge456"),
+    undefined,
+  );
+  assert.equal(needsAgyStateReanchor(compactedThenAborted, cid), false);
 });
 
 test("conversation titles: formatAgyConversationTitle, resolveAgyConversationSequence, and renameAgyConversationsForSessionFile number duplicate conversations cleanly", async () => {

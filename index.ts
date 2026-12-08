@@ -153,6 +153,7 @@ import {
   AGY_GOAL_STATE_ENTRY,
   agyConversationExists,
   forkableAgyConversation,
+  needsAgyStateReanchor,
   restorableAgyConversation,
   restorableAgyGoalState,
   type PersistedAgyConversation,
@@ -1133,9 +1134,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       modelId: ctx.model?.id,
       sessionId: ctx.sessionManager.getSessionId(),
       cwd: ctx.cwd,
+      branch: ctx.sessionManager.getBranch(),
     }));
     if (probe.stale || probe.value.provider !== "antigravity") return;
-    const { modelId, sessionId, cwd } = probe.value;
+    const { modelId, sessionId, cwd, branch } = probe.value;
     const snapshot = await runAntigravity(runtime, service.snapshot);
     if (!snapshot.conversationId || !snapshot.model || snapshot.cwd !== cwd) return;
     trackedConversationId = snapshot.conversationId;
@@ -1154,7 +1156,13 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       contextTokens: observedContextTokens,
     };
     const key = conversationStateKey(state);
-    if (!force && key === persistedConversationKey) return;
+    if (
+      !force &&
+      key === persistedConversationKey &&
+      !needsAgyStateReanchor(branch, snapshot.conversationId)
+    ) {
+      return;
+    }
     try {
       pi.appendEntry(AGY_CONVERSATION_STATE_ENTRY, state);
     } catch {

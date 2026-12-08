@@ -169,6 +169,85 @@ export function parsePersistedAgyState(value: unknown): PersistedAgyState | unde
   };
 }
 
+function isConversationStateEntry(
+  entry: SessionEntry,
+): entry is Extract<SessionEntry, { type: "custom" }> {
+  return (
+    entry.type === "custom" &&
+    (entry.customType === AGY_CONVERSATION_STATE_ENTRY ||
+      entry.customType === "pi-antigravity-conversation-state")
+  );
+}
+
+/**
+ * Check whether entries appended after the latest `pi-agy-conversation-state`
+ * marker still leave the native `agy` conversation restorable.
+ *
+ * Normally no context-changing entry follows the tip marker. When an in-flight
+ * `antigravity` turn is aborted (`Esc`) or errors (e.g. `503 No capacity`),
+ * `snapshot.turns` and usage stay unchanged, so older logs or interrupted
+ * settlements can leave `[user, ..., assistant(aborted|error)]` after the
+ * marker while the native `agy` conversation itself remains valid.
+ */
+function hasOnlyRestorableTrailingEntries(trailing: readonly SessionEntry[]): boolean {
+  if (!trailing.some(isContextChangingEntry)) return true;
+  let pendingUserMessage = false;
+  let sawAgyToolUseInTurn = false;
+  let sawAbortedOrErroredAgyTurn = false;
+  for (const entry of trailing) {
+    if (!isContextChangingEntry(entry)) continue;
+    if (entry.type !== "message") return false;
+    const message = (
+      entry as { message?: { role?: unknown; provider?: unknown; stopReason?: unknown } }
+    ).message;
+    if (message?.role === "user") {
+      pendingUserMessage = true;
+      continue;
+    }
+    if (message?.role === "toolResult") {
+      if (!sawAgyToolUseInTurn) return false;
+      continue;
+    }
+    if (message?.role === "assistant") {
+      if (message.provider !== "antigravity") return false;
+      if (message.stopReason === "toolUse") {
+        sawAgyToolUseInTurn = true;
+        continue;
+      }
+      if (message.stopReason === "aborted" || message.stopReason === "error") {
+        pendingUserMessage = false;
+        sawAgyToolUseInTurn = false;
+        sawAbortedOrErroredAgyTurn = true;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return !pendingUserMessage && !sawAgyToolUseInTurn && sawAbortedOrErroredAgyTurn;
+}
+
+/**
+ * Report whether the latest `pi-agy-conversation-state` marker is behind one or
+ * more restorable aborted/errored `antigravity` turns so `persistConversationState`
+ * should re-anchor it at the branch tip even when `turns` and `usage` did not change.
+ */
+export function needsAgyStateReanchor(
+  branch: readonly SessionEntry[],
+  conversationId?: string,
+): boolean {
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (!isConversationStateEntry(entry)) continue;
+    const state = parsePersistedAgyState(entry.data);
+    if (!state || state.kind !== "conversation") return false;
+    if (conversationId !== undefined && state.conversationId !== conversationId) return false;
+    const trailing = branch.slice(index + 1);
+    return trailing.some(isContextChangingEntry) && hasOnlyRestorableTrailingEntries(trailing);
+  }
+  return false;
+}
+
 function findCompatibleTipConversation(
   branch: readonly SessionEntry[],
   cwd: string,
@@ -178,11 +257,7 @@ function findCompatibleTipConversation(
 ): PersistedAgyConversation | undefined {
   for (let index = branch.length - 1; index >= 0; index -= 1) {
     const entry = branch[index];
-    if (
-      entry.type !== "custom" ||
-      (entry.customType !== AGY_CONVERSATION_STATE_ENTRY &&
-        entry.customType !== "pi-antigravity-conversation-state")
-    ) {
+    if (!isConversationStateEntry(entry)) {
       continue;
     }
     const state = parsePersistedAgyState(entry.data);
@@ -202,7 +277,7 @@ function findCompatibleTipConversation(
     ) {
       return undefined;
     }
-    if (branch.slice(index + 1).some(isContextChangingEntry)) {
+    if (!hasOnlyRestorableTrailingEntries(branch.slice(index + 1))) {
       return undefined;
     }
     // Reject state markers re-anchored after /compact without a post-compaction
@@ -219,12 +294,7 @@ function findCompatibleTipConversation(
         sawCompactionBeforeMarker = true;
         continue;
       }
-      if (
-        sawCompactionBeforeMarker &&
-        priorEntry.type === "custom" &&
-        (priorEntry.customType === AGY_CONVERSATION_STATE_ENTRY ||
-          priorEntry.customType === "pi-antigravity-conversation-state")
-      ) {
+      if (sawCompactionBeforeMarker && isConversationStateEntry(priorEntry)) {
         const priorState = parsePersistedAgyState(priorEntry.data);
         if (
           priorState?.kind === "conversation" &&
