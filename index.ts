@@ -4117,7 +4117,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         );
         if (isBelowRecommendedAgy(binary.version)) {
           lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP HTTP MCP, restored 5m stream timeout, clean logout/re-login, fork/usage/diff fixes); run \`agy update\`.`,
+            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP audio/video/PDF, >64-step compaction/tool-map fix, HTTP MCP, 5m stream timeout, fork/usage fixes); run \`agy update\`.`,
           );
         }
       } else {

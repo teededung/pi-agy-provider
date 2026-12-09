@@ -19,6 +19,7 @@ import {
   AgyStallError,
   type AgyEffort,
   type AgyPromptImage,
+  type AgyPromptMedia,
   type AgyTurnRequest,
 } from "../lib/agy-client.ts";
 import {
@@ -214,6 +215,8 @@ export interface AntigravityRuntimeShape {
     readonly systemPrompt?: string;
     /** Multimodal user image blocks for executors with native image support (ACP). */
     readonly images?: readonly AgyPromptImage[];
+    /** Multimodal audio/video/PDF attachments for ACP executors supporting agy >= 1.5.27. */
+    readonly media?: readonly AgyPromptMedia[];
     /** Active pi-branch history used only when a fresh agy conversation needs restoring. */
     readonly historyBootstrap?: string;
     /**
@@ -595,6 +598,7 @@ const makeRuntime = (
                   .join("\n\n"),
                 ...(useNativeSystemPrompt && systemPrompt ? { systemPrompt } : {}),
                 ...(request.images?.length ? { images: [...request.images] } : {}),
+                ...(request.media?.length ? { media: [...request.media] } : {}),
                 conversationId,
                 model: request.modelId,
                 effort: request.effort,
@@ -745,6 +749,7 @@ const makeRuntime = (
                         }
                       : {}),
                     images: resumingRetry ? undefined : spawnRequest.images,
+                    media: resumingRetry ? undefined : spawnRequest.media,
                     conversationId: resumableConversationId,
                     timeoutMs: !hadStallRetry && !freshFallback ? timeoutMs : remainingMs,
                     progressTimeoutMs: timeoutMs,

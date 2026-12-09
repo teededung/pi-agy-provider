@@ -38,6 +38,14 @@ export interface AgyPromptImage {
   mimeType: string;
 }
 
+export interface AgyPromptMedia {
+  kind: "audio" | "video" | "pdf";
+  data: string;
+  mimeType: string;
+  /** File URI used when sending embedded resource blocks (`video/*`, `application/pdf`). */
+  uri?: string;
+}
+
 export interface AgyTurnRequest {
   prompt: string;
   /** Raw system instructions for executors supporting native system-prompt delivery (ACP). */
@@ -46,6 +54,8 @@ export interface AgyTurnRequest {
   systemPromptRelay?: string;
   /** Multimodal user image blocks for executors supporting native image blocks (ACP). */
   images?: AgyPromptImage[];
+  /** Multimodal audio/video/PDF attachments for ACP executors supporting `agy >= 1.5.27` media blocks. */
+  media?: AgyPromptMedia[];
   /** Resume a prior conversation; omit to start a new one. */
   conversationId?: string;
   /** agy model id, e.g. "gemini-3.8-flash". */

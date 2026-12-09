@@ -12,6 +12,7 @@
 import { spawn } from "node:child_process";
 import { gte, valid } from "semver";
 import {
+  ACP_INVALID_PARAMS_CODE,
   AcpTurnNormalizer,
   AgyAcpClient,
   AgyAcpRpcError,
@@ -1368,6 +1369,29 @@ async function awaitTurnExecution(
       }
     }
   }
+  let attachedMediaBlocks = 0;
+  if (request.media?.length) {
+    for (const item of request.media) {
+      if (!item.data || !item.mimeType) continue;
+      if (item.kind === "audio" && client.supportsPromptAudio()) {
+        blocks.push({ type: "audio", data: item.data, mimeType: item.mimeType });
+        attachedMediaBlocks += 1;
+      } else if (
+        (item.kind === "video" || item.kind === "pdf") &&
+        client.supportsPromptMediaResources()
+      ) {
+        blocks.push({
+          type: "resource",
+          resource: {
+            uri: item.uri || `file:///attachment.${item.kind === "pdf" ? "pdf" : "mp4"}`,
+            mimeType: item.mimeType,
+            blob: item.data,
+          },
+        });
+        attachedMediaBlocks += 1;
+      }
+    }
+  }
   if (promptText || blocks.length === 0) {
     blocks.push({ type: "text", text: neutralizeAgyInterceptedSlashCommands(promptText) });
   }
@@ -1400,14 +1424,38 @@ async function awaitTurnExecution(
     }
   }
 
-  let promptResponse;
-  turn.promptInFlight = true;
-  try {
-    const winner = await Promise.race([
-      client.prompt(sessionId, blocks).then((res) => ({ kind: "prompt" as const, res })),
+  const sendPromptBlocks = (promptBlocks: AcpPromptBlock[]) =>
+    Promise.race([
+      client.prompt(sessionId, promptBlocks).then((res) => ({ kind: "prompt" as const, res })),
       abortedPromise.then((res) => ({ kind: "aborted" as const, res })),
       interrupted,
     ]);
+
+  let promptResponse;
+  turn.promptInFlight = true;
+  try {
+    let winner;
+    try {
+      winner = await sendPromptBlocks(blocks);
+    } catch (promptErr) {
+      if (
+        attachedMediaBlocks > 0 &&
+        promptErr instanceof AgyAcpRpcError &&
+        promptErr.code === ACP_INVALID_PARAMS_CODE &&
+        !turn.aborted &&
+        !request.signal?.aborted &&
+        !turn.stallError
+      ) {
+        // agy 1.5.27 rejects malformed or oversized media up front with -32602;
+        // retry once without auto-attached audio/resource blocks so the turn still proceeds.
+        const fallbackBlocks = blocks.filter((b) => b.type !== "audio" && b.type !== "resource");
+        winner = await sendPromptBlocks(
+          fallbackBlocks.length > 0 ? fallbackBlocks : [{ type: "text", text: "" }],
+        );
+      } else {
+        throw promptErr;
+      }
+    }
     if (winner.kind === "aborted") {
       return winner.res;
     }

@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   calculateCost,
   createAssistantMessageEventStream,
@@ -32,7 +33,7 @@ import {
   type ThinkingLevel,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import type { AgyEffort, AgyPromptImage } from "../lib/agy-client.ts";
+import type { AgyEffort, AgyPromptImage, AgyPromptMedia } from "../lib/agy-client.ts";
 import {
   boundCompactionSummaryFileLists,
   extractAgyCompactionEntrySummary,
@@ -454,6 +455,147 @@ export function extractReferencedPromptImages(
       });
     } catch {
       // unreadable path — leave as plain text
+    }
+  }
+  return attached;
+}
+
+const MAX_REFERENCED_PROMPT_MEDIA = 4;
+const MAX_REFERENCED_PROMPT_MEDIA_BYTES = 20 * 1024 * 1024;
+const REFERENCED_MEDIA_PATH_RE =
+  /["']([^"'\r\n]+?\.(?:pdf|mp3|wav|ogg|opus|flac|m4a|aac|mp4|m4v|mov|webm))["']|(?<=^|[\s(\[:=])([^\s"'`<>()[\]{},;]+?\.(?:pdf|mp3|wav|ogg|opus|flac|m4a|aac|mp4|m4v|mov|webm))(?=$|[\s)\]}>,.;:!?'"`])/gi;
+
+function detectMediaDescriptorFromBytes(
+  ext: string,
+  bytes: Buffer,
+): { kind: AgyPromptMedia["kind"]; mimeType: string } | undefined {
+  const lower = ext.toLowerCase();
+  if (lower === "pdf") {
+    if (bytes.length >= 5 && bytes.subarray(0, 5).toString("ascii") === "%PDF-") {
+      return { kind: "pdf", mimeType: "application/pdf" };
+    }
+    return undefined;
+  }
+  if (lower === "wav") {
+    if (
+      bytes.length >= 12 &&
+      bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+      bytes.subarray(8, 12).toString("ascii") === "WAVE"
+    ) {
+      return { kind: "audio", mimeType: "audio/wav" };
+    }
+    return undefined;
+  }
+  if (lower === "mp3") {
+    if (
+      (bytes.length >= 3 && bytes.subarray(0, 3).toString("ascii") === "ID3") ||
+      (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)
+    ) {
+      return { kind: "audio", mimeType: "audio/mpeg" };
+    }
+    return undefined;
+  }
+  if (lower === "ogg" || lower === "opus") {
+    if (bytes.length >= 4 && bytes.subarray(0, 4).toString("ascii") === "OggS") {
+      return { kind: "audio", mimeType: "audio/ogg" };
+    }
+    return undefined;
+  }
+  if (lower === "flac") {
+    if (bytes.length >= 4 && bytes.subarray(0, 4).toString("ascii") === "fLaC") {
+      return { kind: "audio", mimeType: "audio/flac" };
+    }
+    return undefined;
+  }
+  if (lower === "aac") {
+    if (
+      (bytes.length >= 3 && bytes.subarray(0, 3).toString("ascii") === "ID3") ||
+      (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xf6) === 0xf0)
+    ) {
+      return { kind: "audio", mimeType: "audio/aac" };
+    }
+    return undefined;
+  }
+  if (lower === "m4a") {
+    if (bytes.length >= 8 && bytes.subarray(4, 8).toString("ascii") === "ftyp") {
+      return { kind: "audio", mimeType: "audio/mp4" };
+    }
+    return undefined;
+  }
+  if (lower === "mp4" || lower === "m4v") {
+    if (bytes.length >= 8 && bytes.subarray(4, 8).toString("ascii") === "ftyp") {
+      return { kind: "video", mimeType: "video/mp4" };
+    }
+    return undefined;
+  }
+  if (lower === "mov") {
+    if (bytes.length >= 8) {
+      const atom = bytes.subarray(4, 8).toString("ascii");
+      if (atom === "ftyp" || atom === "moov" || atom === "mdat" || atom === "free" || atom === "wide") {
+        return { kind: "video", mimeType: "video/quicktime" };
+      }
+    }
+    return undefined;
+  }
+  if (lower === "webm") {
+    if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x1a &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0xdf &&
+      bytes[3] === 0xa3
+    ) {
+      return { kind: "video", mimeType: "video/webm" };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve existing local audio, video, and PDF file paths referenced in user
+ * prompt text so `agy >= 1.5.27` ACP turns can attach them natively (inline
+ * `audio` blocks or embedded `resource` blobs) within agy's 20MB media limit.
+ */
+export function extractReferencedPromptMedia(text: string, cwd: string): AgyPromptMedia[] {
+  if (!text) return [];
+  const seenPaths = new Set<string>();
+  const seenHashes = new Set<string>();
+  const attached: AgyPromptMedia[] = [];
+  let totalBytes = 0;
+
+  REFERENCED_MEDIA_PATH_RE.lastIndex = 0;
+  for (const match of text.matchAll(REFERENCED_MEDIA_PATH_RE)) {
+    if (attached.length >= MAX_REFERENCED_PROMPT_MEDIA) break;
+    const rawToken = match[1] ?? match[2];
+    if (!rawToken) continue;
+    const resolved = resolvePromptImageCandidate(rawToken, cwd);
+    if (!resolved || seenPaths.has(resolved)) continue;
+    seenPaths.add(resolved);
+
+    const ext = path.extname(resolved).replace(/^\./, "");
+    if (!ext) continue;
+
+    try {
+      if (!existsSync(resolved)) continue;
+      const st = statSync(resolved);
+      if (!st.isFile() || st.size === 0 || st.size > MAX_REFERENCED_PROMPT_MEDIA_BYTES) continue;
+      if (totalBytes + st.size > MAX_REFERENCED_PROMPT_MEDIA_BYTES) continue;
+      const bytes = readFileSync(resolved);
+      const descriptor = detectMediaDescriptorFromBytes(ext, bytes);
+      if (!descriptor) continue;
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      if (seenHashes.has(hash)) continue;
+      seenHashes.add(hash);
+      totalBytes += bytes.length;
+      attached.push({
+        kind: descriptor.kind,
+        mimeType: descriptor.mimeType,
+        data: bytes.toString("base64"),
+        uri: pathToFileURL(resolved).href,
+      });
+    } catch {
+      // Unreadable path: leave as plain text
     }
   }
   return attached;
@@ -1688,6 +1830,10 @@ export function streamAntigravity(
                 ...extractReferencedPromptImages(rawUserPrompt, turnCwd, userBatch.imageParts),
               ]
             : [];
+        const acpMedia =
+          !summaryRequest && !sideSummaryRequest && turnUsesAcp
+            ? extractReferencedPromptMedia(rawUserPrompt, turnCwd)
+            : [];
 
         let latestContextTokens: number | undefined;
         for (let i = context.messages.length - 1; i >= 0; i -= 1) {
@@ -1713,6 +1859,7 @@ export function streamAntigravity(
             // (stripping conflicting <btw_capabilities> tool claims).
             systemPrompt: effectiveSystemPrompt,
             images: acpImages.length === 0 ? undefined : acpImages,
+            media: acpMedia.length === 0 ? undefined : acpMedia,
             historyBootstrap:
               summaryRequest || sideSummaryRequest
                 ? undefined

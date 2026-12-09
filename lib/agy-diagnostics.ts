@@ -8,12 +8,13 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes ACP single-process HTTP MCP + lazy tool opt-in, restored 5m stream idle timeout, clean logout/re-login state reset, autoReview & session/fork, `agy usage`, and multi-edit `edit_file` through agy 1.5.26. */
-export const RECOMMENDED_AGY_VERSION = "1.5.26";
+/** Soft target: includes ACP multimodal audio/video/PDF, >64-step compaction/tool-map fix, single-process HTTP MCP + lazy tool opt-in, restored 5m stream timeout, clean logout/re-login, autoReview & session/fork, `agy usage`, and multi-edit `edit_file` through agy 1.5.27. */
+export const RECOMMENDED_AGY_VERSION = "1.5.27";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";
 export const AGY_HTTP_MCP_MIN_VERSION = "1.5.26";
+export const AGY_ACP_MULTIMODAL_MIN_VERSION = "1.5.27";
 export function isBelowRecommendedAgy(version: string | undefined): boolean {
   return Boolean(version && valid(version) && !gte(version, RECOMMENDED_AGY_VERSION));
 }
@@ -28,6 +29,9 @@ export function supportsAgySystemProxy(version: string | undefined): boolean {
 }
 export function supportsAgyHttpMcp(version: string | undefined): boolean {
   return Boolean(version && valid(version) && gte(version, AGY_HTTP_MCP_MIN_VERSION));
+}
+export function supportsAgyAcpMultimodal(version: string | undefined): boolean {
+  return Boolean(version && valid(version) && gte(version, AGY_ACP_MULTIMODAL_MIN_VERSION));
 }
 export const AGY_VERSION_TIMEOUT_MS = 5_000;
 const DIAGNOSTIC_LIMIT = 8_192;

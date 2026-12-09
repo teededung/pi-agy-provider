@@ -21,6 +21,7 @@ import {
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_AUTH_REQUIRED_CODE = -32000;
+export const ACP_INVALID_PARAMS_CODE = -32602;
 const DEFAULT_STDIO_MAX_LINE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_RPC_TIMEOUT_MS = 60_000;
@@ -39,12 +40,31 @@ export interface AcpPromptImageBlock {
   mimeType: string;
 }
 
+export interface AcpPromptAudioBlock {
+  type: "audio";
+  data: string;
+  mimeType: string;
+}
+
+export interface AcpPromptResourceBlock {
+  type: "resource";
+  resource: {
+    uri: string;
+    mimeType: string;
+    blob: string;
+  };
+}
+
 export interface AcpPromptTextBlock {
   type: "text";
   text: string;
 }
 
-export type AcpPromptBlock = AcpPromptTextBlock | AcpPromptImageBlock;
+export type AcpPromptBlock =
+  | AcpPromptTextBlock
+  | AcpPromptImageBlock
+  | AcpPromptAudioBlock
+  | AcpPromptResourceBlock;
 
 export interface AcpAuthMethod {
   id: string;
@@ -1570,6 +1590,23 @@ export class AgyAcpClient {
 
   supportsPromptImages(): boolean {
     return Boolean(this.#initResult?.agentCapabilities?.promptCapabilities?.image);
+  }
+
+  supportsPromptAudio(): boolean {
+    return Boolean(this.#initResult?.agentCapabilities?.promptCapabilities?.audio);
+  }
+
+  supportsEmbeddedContext(): boolean {
+    return Boolean(this.#initResult?.agentCapabilities?.promptCapabilities?.embeddedContext);
+  }
+
+  /**
+   * Embedded binary media resources (`video/*`, `application/pdf`) were added
+   * alongside `promptCapabilities.audio` in `agy 1.5.27`. Older builds advertised
+   * `embeddedContext` for text resources only.
+   */
+  supportsPromptMediaResources(): boolean {
+    return this.supportsPromptAudio() && this.supportsEmbeddedContext();
   }
 
   supportsAdditionalDirectories(): boolean {
