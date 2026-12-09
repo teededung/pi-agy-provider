@@ -17,6 +17,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   type AssistantMessage,
+  type ImageContent,
   type Message,
   type ThinkingLevel as AiThinkingLevel,
   type UserMessage,
@@ -43,6 +44,44 @@ import {
 import { loadBtwExtensionResources, readBtwExtensionSources, readBtwWorkspaceMode } from "./btw-extension-tools.ts";
 import { createBtwSshWorkspace, type BtwSshWorkspace } from "./btw-ssh-workspace.ts";
 import { AGY_BTW_INTERCEPT_EVENT, type AgyBtwInterceptPayload } from "../lib/subagents.ts";
+
+export const IMAGE_COMPRESS_TRANSFORM_INPUT_EVENT = "pi-img-compress:transform-input";
+export const IMAGE_COMPRESS_COLLECT_DRAFTS_EVENT = "pi-img-compress:collect-drafts";
+
+export interface ImageCompressTransformInputPayload {
+  text: string;
+  images?: ImageContent[];
+  cwd?: string;
+  scanPaths?: boolean;
+  promise?: Promise<{
+    changed: boolean;
+    text: string;
+    images: ImageContent[] | undefined;
+  }>;
+}
+
+export async function resolveBtwPromptImages(
+  events: Pick<ExtensionAPI["events"], "emit"> | undefined,
+  text: string,
+  cwd: string,
+): Promise<{ text: string; images?: ImageContent[] }> {
+  if (!events || !text) return { text };
+  const payload: ImageCompressTransformInputPayload = { text, cwd };
+  events.emit(IMAGE_COMPRESS_TRANSFORM_INPUT_EVENT, payload);
+  if (!payload.promise) return { text };
+  try {
+    const result = await payload.promise;
+    if (result?.changed) {
+      return {
+        text: result.text || text,
+        ...(result.images?.length ? { images: result.images } : {}),
+      };
+    }
+  } catch {
+    // Best-effort image resolution; fall back to raw question text.
+  }
+  return { text };
+}
 
 export const BTW_COMMANDS = [
   { name: "btw", description: "Continue a side conversation in a focused BTW modal. Add --save to also persist a visible note." },
@@ -353,6 +392,7 @@ type OverlayRuntime = {
   refresh?: () => void;
   close?: () => void;
   finish?: () => void;
+  getDraft?: () => string;
   setDraft?: (value: string) => void;
   closed?: boolean;
 };
@@ -3572,6 +3612,7 @@ export default function (pi: ExtensionAPI) {
 
           overlay.focused = runtime.handle?.isFocused() ?? true;
           overlay.setDraft(overlayDraft);
+          runtime.getDraft = () => overlay.getDraft();
           runtime.setDraft = (value) => {
             overlay.setDraft(value);
           };
@@ -4003,13 +4044,19 @@ export default function (pi: ExtensionAPI) {
     mode: BtwThreadMode,
   ): Promise<void> {
     const generation = btwLifecycleGeneration;
+    const resolved = await resolveBtwPromptImages(pi.events, question, ctx.cwd);
+    if (generation !== btwLifecycleGeneration) {
+      return;
+    }
+    const resolvedQuestion = resolved.text;
+    const resolvedImages = resolved.images;
     const shouldQueue =
       activeBtwExecutions > 0 ||
       queuedPrompts.length > 0 ||
       Boolean(activeBtwSession?.session.isStreaming);
     const queuedId = shouldQueue ? nextQueuedPromptId++ : null;
     if (queuedId !== null) {
-      queuedPrompts.push({ id: queuedId, question, generation });
+      queuedPrompts.push({ id: queuedId, question: resolvedQuestion, generation });
     }
     const dequeuePrompt = () => {
       if (queuedId === null) {
@@ -4030,7 +4077,7 @@ export default function (pi: ExtensionAPI) {
           dequeuePrompt();
           return;
         }
-        await executeBtw(ctx, question, saveRequested, mode, generation, dequeuePrompt);
+        await executeBtw(ctx, resolvedQuestion, saveRequested, mode, generation, dequeuePrompt, resolvedImages);
       } finally {
         dequeuePrompt();
         activeBtwExecutions = Math.max(0, activeBtwExecutions - 1);
@@ -4068,6 +4115,7 @@ export default function (pi: ExtensionAPI) {
     mode: BtwThreadMode,
     generation: number,
     onPromptStarting?: () => void,
+    images?: ImageContent[],
   ): Promise<void> {
     const isCurrentGeneration = () => generation === btwLifecycleGeneration;
     lastUiContext = ctx;
@@ -4152,7 +4200,10 @@ export default function (pi: ExtensionAPI) {
 
     try {
       sessionRuntime.workspace?.assertCurrent();
-      await session.prompt(question, { source: "extension" });
+      await session.prompt(question, {
+        source: "extension",
+        ...(images?.length ? { images } : {}),
+      });
       if (!isCurrentGeneration()) {
         return;
       }
@@ -4376,6 +4427,15 @@ export default function (pi: ExtensionAPI) {
     invalidateBtwLifecycle();
     await disposeBtwSession();
     dismissOverlay();
+  });
+
+  pi.events.on(IMAGE_COMPRESS_COLLECT_DRAFTS_EVENT, (raw) => {
+    const payload = raw as { drafts?: string[] } | undefined;
+    if (!Array.isArray(payload?.drafts)) return;
+    const activeDraft = overlayRuntime?.getDraft?.() ?? overlayDraft;
+    if (activeDraft) {
+      payload.drafts.push(activeDraft);
+    }
   });
 
   pi.events.on(AGY_BTW_INTERCEPT_EVENT, (raw) => {
