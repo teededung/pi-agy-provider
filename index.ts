@@ -153,9 +153,11 @@ import {
   AGY_GOAL_STATE_ENTRY,
   agyConversationExists,
   forkableAgyConversation,
+  isSameBranchTipTreeNavigation,
   needsAgyStateReanchor,
   restorableAgyConversation,
   restorableAgyGoalState,
+  restorableTreeAgyConversation,
   type PersistedAgyConversation,
   type PersistedAgyGoalState,
   type PersistedAgyReset,
@@ -2901,27 +2903,103 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     requestFooterRender?.();
   });
 
-  pi.on("session_tree", async (_event, ctx: ExtensionContext) => {
-    // An agy conversation cannot be rewound to match a different pi branch.
-    // Restart it and bootstrap the selected branch on the next provider call.
+  pi.on("session_before_tree", async (event, ctx: ExtensionContext) => {
+    activeSessionCtx = ctx;
+    const probe = probeCtx(() => ({
+      provider: ctx.model?.provider,
+      targetEntry: ctx.sessionManager.getEntry(event.preparation.targetId),
+    }));
+    if (probe.stale || probe.value.provider !== "antigravity") return undefined;
+    if (isSameBranchTipTreeNavigation(event.preparation, probe.value.targetEntry)) {
+      return { cancel: true };
+    }
+    return undefined;
+  });
+
+  pi.on("session_tree", async (event, ctx: ExtensionContext) => {
+    // An agy conversation cannot be rewound mid-branch, so genuine rewinds or
+    // summarized switches restart agy and bootstrap the selected branch.
+    // Jumping to an un-diverged tip of a branch that already owns a live agy
+    // conversation restores it in place and preserves its context bar.
     activeSessionCtx = ctx;
     setAgyCompactingUi(false);
-    const provider = probeCtx(() => ctx.model?.provider);
-    if (!provider.stale) syncWrapperToolActivation(provider.value);
-    const cwd = probeCtx(() => ctx.cwd);
-    if (cwd.stale) return;
-    const previousConversationId = await captureActiveConversationId();
-    await runAntigravity(runtime, service.setSession(cwd.value, undefined, true));
-    detachConversationMetadata(previousConversationId);
-    appendConversationReset(ctx);
-    persistedGoalKey = undefined;
-    const treeProbe = probeCtx(() => ({
-      branch: ctx.sessionManager.getBranch(),
+    const probe = probeCtx(() => ({
+      provider: ctx.model?.provider,
+      cwd: ctx.cwd,
       sessionId: ctx.sessionManager.getSessionId(),
+      branch: ctx.sessionManager.getBranch(),
+      allEntries: ctx.sessionManager.getEntries(),
     }));
-    const restoredTreeGoal = !treeProbe.stale
-      ? restorableAgyGoalState(treeProbe.value.branch, treeProbe.value.sessionId)
-      : undefined;
+    if (probe.stale) return;
+    const { provider, cwd, sessionId, branch, allEntries } = probe.value;
+    syncWrapperToolActivation(provider);
+    const previousConversationId = await captureActiveConversationId();
+    const currentBridgeServer = BRIDGE_ENABLED ? mcpConfig.serverName : undefined;
+    const treeCandidate =
+      !event.summaryEntry && provider === "antigravity"
+        ? restorableTreeAgyConversation(
+            allEntries,
+            branch,
+            sessionId,
+            cwd,
+            getToolMode(),
+            currentBridgeServer,
+          )
+        : undefined;
+    const compatibleTreeRestore =
+      treeCandidate && (await agyConversationExists(treeCandidate.state.conversationId))
+        ? treeCandidate
+        : undefined;
+
+    if (compatibleTreeRestore) {
+      const restoredState: PersistedAgyConversation = {
+        ...compatibleTreeRestore.state,
+        bridgeServer: currentBridgeServer,
+      };
+      const sameConversation =
+        Boolean(previousConversationId) && previousConversationId === restoredState.conversationId;
+      trackedConversationId = restoredState.conversationId;
+      if (!sameConversation) {
+        if (previousConversationId) detachConversationMetadata(previousConversationId);
+        await runAntigravity(
+          runtime,
+          service.restoreConversation({
+            conversationId: restoredState.conversationId,
+            modelId: restoredState.modelId,
+            cwd: restoredState.cwd,
+            turns: restoredState.turns,
+            usage: restoredState.usage,
+          }),
+        );
+        observedContextTokens = restoredState.contextTokens;
+      } else if (observedContextTokens === undefined) {
+        observedContextTokens = restoredState.contextTokens;
+      }
+      if (compatibleTreeRestore.needsReanchor) {
+        try {
+          pi.appendEntry(AGY_CONVERSATION_STATE_ENTRY, restoredState);
+        } catch {
+          // Session went stale mid-tree-restore.
+        }
+      }
+      persistedConversationKey = conversationStateKey(restoredState);
+      await syncSessionNameToAgy(ctx, restoredState.conversationId);
+      if (!sameConversation) {
+        subagentRoster.clear();
+        setAgyTasksWidget(0);
+        setAgyArtifactsWidget(0);
+      }
+    } else {
+      await runAntigravity(runtime, service.setSession(cwd, undefined, true));
+      detachConversationMetadata(previousConversationId);
+      appendConversationReset(ctx);
+      subagentRoster.clear();
+      setAgyTasksWidget(0);
+      setAgyArtifactsWidget(0);
+    }
+
+    persistedGoalKey = undefined;
+    const restoredTreeGoal = restorableAgyGoalState(branch, sessionId);
     activeGoal = restoredTreeGoal
       ? {
           request: restoredTreeGoal.request,
@@ -2936,9 +3014,6 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
     const ui = probeCtx(() => ctx.ui);
     if (!ui.stale && ui.value) updateOrchestrationStatus(ui.value);
-    subagentRoster.clear();
-    setAgyTasksWidget(0);
-    setAgyArtifactsWidget(0);
     renderAgyStatusWidget(true);
     invalidateFooter?.();
     requestFooterRender?.();

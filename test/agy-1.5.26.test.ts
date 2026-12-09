@@ -38,8 +38,10 @@ import {
 import {
   AGY_CONVERSATION_STATE_ENTRY,
   forkableAgyConversation,
+  isSameBranchTipTreeNavigation,
   needsAgyStateReanchor,
   restorableAgyConversation,
+  restorableTreeAgyConversation,
 } from "../lib/conversation-state.ts";
 import { createPrivateMcpConfig } from "../lib/mcp-config.ts";
 import { extractBridgedToolSummary } from "../lib/tool-summary.ts";
@@ -627,6 +629,300 @@ test("conversation restore: preserves agy conversation across aborted/errored tu
     undefined,
   );
   assert.equal(needsAgyStateReanchor(compactedThenAborted, cid), false);
+});
+
+test("/tree navigation: cancels hidden-metadata same-branch re-selection and restores un-diverged branch tips without stale rewind", () => {
+  const sessionId = "sess-tree";
+  const cwd = "/repo";
+  const cidA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const cidB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+  const makeMarker = (
+    id: string,
+    parentId: string | null,
+    conversationId: string,
+    turns: number,
+    contextTokens: number,
+  ) => ({
+    type: "custom",
+    id,
+    parentId,
+    customType: AGY_CONVERSATION_STATE_ENTRY,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId,
+      conversationId,
+      cwd,
+      modelId: "gemini-4-neon",
+      toolMode: "pi",
+      bridgeServer: "pi-oldbridge123",
+      turns,
+      usage: { input_tokens: 1000 * turns, output_tokens: 500 * turns },
+      contextTokens,
+    },
+  });
+
+  const makeReset = (id: string, parentId: string | null) => ({
+    type: "custom",
+    id,
+    parentId,
+    customType: AGY_CONVERSATION_STATE_ENTRY,
+    data: { version: 1, kind: "reset", sessionId, cwd },
+  });
+
+  // 1. Same-branch tip re-selection via /tree (user selects last visible assistant message `a2`
+  //    while `oldLeafId` is hidden `a4` marker after `a3` tool summaries).
+  const a1 = { type: "message", id: "a1", parentId: null, message: { role: "user", content: "hi" } };
+  const a2 = {
+    type: "message",
+    id: "a2",
+    parentId: "a1",
+    message: { role: "assistant", provider: "antigravity", stopReason: "stop", content: [] },
+  };
+  const a3 = {
+    type: "custom",
+    id: "a3",
+    parentId: "a2",
+    customType: "pi-agy-tool-summaries",
+    data: {},
+  };
+  const a4 = makeMarker("a4", "a3", cidA, 1, 120_000);
+  const a4Think = {
+    type: "thinking_level_change",
+    id: "a4t",
+    parentId: "a4",
+    thinkingLevel: "high",
+  };
+
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "a4",
+        commonAncestorId: "a2",
+        entriesToSummarize: [a3, a4] as any,
+        userWantsSummary: false,
+      },
+      a2 as any,
+    ),
+    true,
+  );
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "a4t",
+        commonAncestorId: "a2",
+        entriesToSummarize: [a3, a4, a4Think] as any,
+        userWantsSummary: false,
+      },
+      a2 as any,
+    ),
+    true,
+  );
+  // Must NOT cancel when summarizing, labeling, selecting user message, switching branches, or rewinding real turns.
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "a4",
+        commonAncestorId: "a2",
+        entriesToSummarize: [a3, a4] as any,
+        userWantsSummary: true,
+      },
+      a2 as any,
+    ),
+    false,
+  );
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "a4",
+        commonAncestorId: "a2",
+        entriesToSummarize: [a3, a4] as any,
+        userWantsSummary: false,
+        label: "saved",
+      },
+      a2 as any,
+    ),
+    false,
+  );
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a1",
+        oldLeafId: "a4",
+        commonAncestorId: "a1",
+        entriesToSummarize: [a2, a3, a4] as any,
+        userWantsSummary: false,
+      },
+      a1 as any,
+    ),
+    false,
+  );
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "b4",
+        commonAncestorId: "a1",
+        entriesToSummarize: [a3, a4] as any,
+        userWantsSummary: false,
+      },
+      a2 as any,
+    ),
+    false,
+  );
+  // Non-agy tail (e.g. only thinking_level_change) stays untouched.
+  assert.equal(
+    isSameBranchTipTreeNavigation(
+      {
+        targetId: "a2",
+        oldLeafId: "a4t",
+        commonAncestorId: "a2",
+        entriesToSummarize: [a4Think] as any,
+        userWantsSummary: false,
+      },
+      a2 as any,
+    ),
+    false,
+  );
+
+  // 2. Switching between two distinct branch tips in /tree preserves each branch's agy conversation + context tokens.
+  const bReset = makeReset("br", "a2");
+  const b1 = { type: "message", id: "b1", parentId: "br", message: { role: "user", content: "alt" } };
+  const b2 = {
+    type: "message",
+    id: "b2",
+    parentId: "b1",
+    message: { role: "assistant", provider: "antigravity", stopReason: "stop", content: [] },
+  };
+  const b3 = makeMarker("b3", "b2", cidB, 1, 80_000);
+  const twoBranchTree = [a1, a2, a3, a4, bReset, b1, b2, b3] as any;
+
+  // Selecting hidden marker `a4` directly restores cidA without re-anchor.
+  const directTip = restorableTreeAgyConversation(
+    twoBranchTree,
+    [a1, a2, a3, a4] as any,
+    sessionId,
+    cwd,
+    "pi",
+    "pi-newbridge456",
+  );
+  assert.equal(directTip?.state.conversationId, cidA);
+  assert.equal(directTip?.state.contextTokens, 120_000);
+  assert.equal(directTip?.needsReanchor, false);
+
+  // Selecting last visible assistant message `a2` (default /tree filter) restores cidA and requests tip re-anchor.
+  const visibleTip = restorableTreeAgyConversation(
+    twoBranchTree,
+    [a1, a2] as any,
+    sessionId,
+    cwd,
+    "pi",
+    "pi-newbridge456",
+  );
+  assert.equal(visibleTip?.state.conversationId, cidA);
+  assert.equal(visibleTip?.state.contextTokens, 120_000);
+  assert.equal(visibleTip?.needsReanchor, true);
+
+  // Jumping back to `a2` again AFTER a sibling re-anchor marker `a4dup` was appended onto `a2` still restores cidA.
+  const a4Dup = makeMarker("a4dup", "a2", cidA, 1, 120_000);
+  const reanchoredTree = [...twoBranchTree, a4Dup] as any;
+  assert.equal(
+    restorableTreeAgyConversation(
+      reanchoredTree,
+      [a1, a2] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    )?.state.conversationId,
+    cidA,
+  );
+
+  // Selecting `a2` with a label appended onto `a2` still restores cidA.
+  const aLabel = { type: "label", id: "albl", parentId: "a2", targetId: "a2", label: "keep" };
+  assert.equal(
+    restorableTreeAgyConversation(
+      [...twoBranchTree, aLabel] as any,
+      [a1, a2, aLabel] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    )?.state.conversationId,
+    cidA,
+  );
+
+  // 3. CRITICAL SAFETY GUARDS: rewinding to an earlier turn of cidA MUST return undefined!
+  const a5 = { type: "message", id: "a5", parentId: "a4", message: { role: "user", content: "turn 2" } };
+  const a6 = {
+    type: "message",
+    id: "a6",
+    parentId: "a5",
+    message: { role: "assistant", provider: "antigravity", stopReason: "stop", content: [] },
+  };
+  const a7 = makeMarker("a7", "a6", cidA, 2, 210_000);
+  const progressedTree = [a1, a2, a3, a4, a5, a6, a7] as any;
+
+  // Selecting `a2` or `a4` when cidA has already progressed to turn 2 (`a7`) must NOT restore stale cidA.
+  assert.equal(
+    restorableTreeAgyConversation(
+      progressedTree,
+      [a1, a2] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    ),
+    undefined,
+  );
+  assert.equal(
+    restorableTreeAgyConversation(
+      progressedTree,
+      [a1, a2, a3, a4] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    ),
+    undefined,
+  );
+
+  // Selecting `a4` when an un-anchored turn (`a5`, `a6Aborted`) ran after `a4` must NOT restore cidA.
+  const a6Aborted = {
+    type: "message",
+    id: "a6a",
+    parentId: "a5",
+    message: { role: "assistant", provider: "antigravity", stopReason: "aborted", content: [] },
+  };
+  assert.equal(
+    restorableTreeAgyConversation(
+      [a1, a2, a3, a4, a5, a6Aborted] as any,
+      [a1, a2, a3, a4] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    ),
+    undefined,
+  );
+
+  // Selecting a branch ending with `reset` must NOT walk past reset to resurrect cidA.
+  assert.equal(
+    restorableTreeAgyConversation(
+      twoBranchTree,
+      [a1, a2, bReset] as any,
+      sessionId,
+      cwd,
+      "pi",
+      "pi-newbridge456",
+    ),
+    undefined,
+  );
 });
 
 test("conversation titles: formatAgyConversationTitle, resolveAgyConversationSequence, and renameAgyConversationsForSessionFile number duplicate conversations cleanly", async () => {

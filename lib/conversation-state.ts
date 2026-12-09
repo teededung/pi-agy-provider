@@ -248,13 +248,13 @@ export function needsAgyStateReanchor(
   return false;
 }
 
-function findCompatibleTipConversation(
+function findCompatibleTipConversationWithIndex(
   branch: readonly SessionEntry[],
   cwd: string,
   toolMode: AgyToolMode,
   bridgeServer: string | undefined,
   sessionIdCheck: (markerSessionId: string) => boolean,
-): PersistedAgyConversation | undefined {
+): { state: PersistedAgyConversation; markerIndex: number } | undefined {
   for (let index = branch.length - 1; index >= 0; index -= 1) {
     const entry = branch[index];
     if (!isConversationStateEntry(entry)) {
@@ -304,8 +304,289 @@ function findCompatibleTipConversation(
         }
       }
     }
-    return state;
+    return { state, markerIndex: index };
   }
+  return undefined;
+}
+
+function findCompatibleTipConversation(
+  branch: readonly SessionEntry[],
+  cwd: string,
+  toolMode: AgyToolMode,
+  bridgeServer: string | undefined,
+  sessionIdCheck: (markerSessionId: string) => boolean,
+): PersistedAgyConversation | undefined {
+  return findCompatibleTipConversationWithIndex(
+    branch,
+    cwd,
+    toolMode,
+    bridgeServer,
+    sessionIdCheck,
+  )?.state;
+}
+
+export interface TreeNavigationPreparationLike {
+  readonly targetId: string;
+  readonly oldLeafId: string | null;
+  readonly commonAncestorId: string | null;
+  readonly entriesToSummarize: readonly SessionEntry[];
+  readonly userWantsSummary: boolean;
+  readonly label?: string;
+}
+
+function isHiddenAgyMetadataEntry(entry: SessionEntry): boolean {
+  return (
+    entry.type === "custom" &&
+    (entry.customType.startsWith("pi-agy-") || entry.customType.startsWith("pi-antigravity-"))
+  );
+}
+
+/**
+ * Detect when `/tree` selects the last visible node of the active branch
+ * (e.g. clicking the latest assistant message to cancel out of `/tree`), where
+ * the only entries between `targetId` and `oldLeafId` are hidden
+ * non-context-changing metadata including at least one `pi-agy-*` entry.
+ */
+export function isSameBranchTipTreeNavigation(
+  preparation: TreeNavigationPreparationLike,
+  targetEntry: SessionEntry | undefined,
+): boolean {
+  if (!preparation.oldLeafId || preparation.targetId === preparation.oldLeafId) return false;
+  if (preparation.commonAncestorId !== preparation.targetId) return false;
+  if (preparation.userWantsSummary || Boolean(preparation.label?.trim())) return false;
+  if (!targetEntry) return false;
+  if (
+    targetEntry.type === "custom_message" ||
+    (targetEntry.type === "message" &&
+      (targetEntry as { message?: { role?: unknown } }).message?.role === "user")
+  ) {
+    return false;
+  }
+  const trailing = preparation.entriesToSummarize;
+  if (trailing.length === 0) return false;
+  if (trailing.some(isContextChangingEntry)) return false;
+  return trailing.some(isHiddenAgyMetadataEntry);
+}
+
+export interface RestorableTreeAgyConversation {
+  readonly state: PersistedAgyConversation;
+  /** True when the matched marker sits below `branch` as hidden metadata or behind restorable aborted turns. */
+  readonly needsReanchor: boolean;
+}
+
+function getEntryId(entry: SessionEntry): string | undefined {
+  const id = (entry as { id?: unknown }).id;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+function getEntryParentId(entry: SessionEntry): string | undefined {
+  const parentId = (entry as { parentId?: unknown }).parentId;
+  return typeof parentId === "string" && parentId.length > 0 ? parentId : undefined;
+}
+
+/**
+ * Find a restorable `agy` conversation after `/tree` navigation when the
+ * selected branch is still at an un-diverged tip of that conversation.
+ *
+ * Unlike `restorableAgyConversation`, this inspects the full session tree
+ * (`allEntries`) to:
+ * 1. Find hidden `pi-agy-conversation-state` markers directly below the last
+ *    visible message of a branch (hidden by `/tree`'s default filter).
+ * 2. Reject stale rewinds whenever the conversation continued on another branch
+ *    or has context-changing descendants outside the selected branch.
+ */
+export function restorableTreeAgyConversation(
+  allEntries: readonly SessionEntry[],
+  branch: readonly SessionEntry[],
+  sessionId: string,
+  cwd: string,
+  toolMode: AgyToolMode = "native",
+  bridgeServer?: string,
+): RestorableTreeAgyConversation | undefined {
+  if (branch.length === 0) return undefined;
+  const byId = new Map<string, SessionEntry>();
+  const childrenByParent = new Map<string, SessionEntry[]>();
+  for (const entry of allEntries) {
+    const id = getEntryId(entry);
+    if (id) byId.set(id, entry);
+    const parentId = getEntryParentId(entry);
+    if (parentId) {
+      let children = childrenByParent.get(parentId);
+      if (!children) {
+        children = [];
+        childrenByParent.set(parentId, children);
+      }
+      children.push(entry);
+    }
+  }
+
+  const lastContextEntryIdFor = (startId: string | undefined): string | null => {
+    const visited = new Set<string>();
+    let currentId = startId;
+    while (currentId && !visited.has(currentId)) {
+      visited.add(currentId);
+      const entry = byId.get(currentId);
+      if (!entry) break;
+      if (isContextChangingEntry(entry)) return currentId;
+      currentId = getEntryParentId(entry);
+    }
+    return null;
+  };
+
+  const isUndiverged = (
+    extendedBranch: readonly SessionEntry[],
+    markerId: string,
+    cid: string,
+  ): boolean => {
+    const branchIds = new Set<string>();
+    let anchorId: string | null = null;
+    for (const entry of extendedBranch) {
+      const id = getEntryId(entry);
+      if (!id) continue;
+      branchIds.add(id);
+      if (isContextChangingEntry(entry)) anchorId = id;
+    }
+
+    const inBranchStack: string[] = [];
+    const visitedInBranch = new Set<string>();
+    if (anchorId) {
+      inBranchStack.push(anchorId);
+      visitedInBranch.add(anchorId);
+    }
+    if (!visitedInBranch.has(markerId)) {
+      inBranchStack.push(markerId);
+      visitedInBranch.add(markerId);
+    }
+
+    const outsideStack: SessionEntry[] = [];
+    const visitedOutside = new Set<string>();
+    while (inBranchStack.length > 0) {
+      const currentId = inBranchStack.pop()!;
+      for (const child of childrenByParent.get(currentId) ?? []) {
+        const childId = getEntryId(child);
+        if (childId && branchIds.has(childId)) {
+          if (!visitedInBranch.has(childId)) {
+            visitedInBranch.add(childId);
+            inBranchStack.push(childId);
+          }
+          continue;
+        }
+        if (childId) {
+          if (visitedOutside.has(childId)) continue;
+          visitedOutside.add(childId);
+        }
+        outsideStack.push(child);
+      }
+    }
+
+    while (outsideStack.length > 0) {
+      const node = outsideStack.pop()!;
+      if (isConversationStateEntry(node)) {
+        const parsed = parsePersistedAgyState(node.data);
+        if (!parsed || parsed.kind === "reset") continue;
+        if (parsed.conversationId !== cid) continue;
+        const nodeId = getEntryId(node);
+        if (lastContextEntryIdFor(nodeId) !== anchorId) return false;
+      } else if (isContextChangingEntry(node)) {
+        return false;
+      }
+      const nodeId = getEntryId(node);
+      if (!nodeId) continue;
+      for (const child of childrenByParent.get(nodeId) ?? []) {
+        const childId = getEntryId(child);
+        if (childId) {
+          if (branchIds.has(childId) || visitedOutside.has(childId)) continue;
+          visitedOutside.add(childId);
+        }
+        outsideStack.push(child);
+      }
+    }
+
+    for (const entry of allEntries) {
+      const entryId = getEntryId(entry);
+      if (entryId && branchIds.has(entryId)) continue;
+      if (!isConversationStateEntry(entry)) continue;
+      const parsed = parsePersistedAgyState(entry.data);
+      if (parsed?.kind === "conversation" && parsed.conversationId === cid) {
+        if (lastContextEntryIdFor(entryId) !== anchorId) return false;
+      }
+    }
+
+    return true;
+  };
+
+  // Location A: compatible conversation state marker already lies on `branch`.
+  const direct = findCompatibleTipConversationWithIndex(
+    branch,
+    cwd,
+    toolMode,
+    bridgeServer,
+    (markerSessionId) => markerSessionId === sessionId,
+  );
+  if (direct) {
+    const markerId = getEntryId(branch[direct.markerIndex]);
+    if (markerId && isUndiverged(branch, markerId, direct.state.conversationId)) {
+      return {
+        state: direct.state,
+        needsReanchor: needsAgyStateReanchor(branch, direct.state.conversationId),
+      };
+    }
+    return undefined;
+  }
+
+  // Location B: hidden conversation state marker sits below the last context-changing
+  // entry of `branch` (typical when clicking the last visible assistant message in `/tree`).
+  let anchorIndex = -1;
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (isContextChangingEntry(entry)) {
+      anchorIndex = index;
+      break;
+    }
+    // Never walk past an explicit reset or incompatible conversation state marker.
+    if (isConversationStateEntry(entry)) return undefined;
+  }
+  if (anchorIndex < 0) return undefined;
+  const anchorId = getEntryId(branch[anchorIndex]);
+  if (!anchorId) return undefined;
+
+  const prefix = branch.slice(0, anchorIndex + 1);
+  const candidates: Array<{ path: SessionEntry[]; markerId: string }> = [];
+  const stack: Array<{ id: string; tail: SessionEntry[] }> = [{ id: anchorId, tail: [] }];
+  const visited = new Set<string>([anchorId]);
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const child of childrenByParent.get(current.id) ?? []) {
+      const childId = getEntryId(child);
+      if (!childId || visited.has(childId)) continue;
+      visited.add(childId);
+      if (isContextChangingEntry(child)) continue;
+      if (isConversationStateEntry(child)) {
+        const parsed = parsePersistedAgyState(child.data);
+        if (!parsed || parsed.kind === "reset") continue;
+        candidates.push({ path: [...prefix, ...current.tail, child], markerId: childId });
+        stack.push({ id: childId, tail: [...current.tail, child] });
+        continue;
+      }
+      stack.push({ id: childId, tail: [...current.tail, child] });
+    }
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i];
+    const matched = findCompatibleTipConversationWithIndex(
+      candidate.path,
+      cwd,
+      toolMode,
+      bridgeServer,
+      (markerSessionId) => markerSessionId === sessionId,
+    );
+    if (!matched) continue;
+    if (isUndiverged(candidate.path, candidate.markerId, matched.state.conversationId)) {
+      return { state: matched.state, needsReanchor: true };
+    }
+  }
+
   return undefined;
 }
 
