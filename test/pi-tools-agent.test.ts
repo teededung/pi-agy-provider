@@ -4005,7 +4005,9 @@ test("streamAntigravity ignores stale historical Individual quota reached errors
       { messages: [{ role: "user", content: "turn 1 on claude", timestamp: 1 }] } as unknown as TranscriptContext,
     ).result();
     assert.equal(res1.stopReason, "error");
-    assert.equal(res1.errorMessage, staleErr);
+    assert.ok(res1.errorMessage?.includes(staleErr.replace(/\.$/, "")));
+    assert.match(res1.errorMessage ?? "", /quota exceeded/i);
+    assert.doesNotMatch(res1.errorMessage ?? "", /\.\./);
 
     const res2 = await streamFn(
       geminiModel,

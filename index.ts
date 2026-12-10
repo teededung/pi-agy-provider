@@ -102,6 +102,7 @@ import {
   type SkillLite,
 } from "./lib/skills.ts";
 import {
+  AGY_MODEL_INPUT_LIMITS,
   AGY_PI_SCHEDULING_CONTEXT_WINDOW,
   ALL_FALLBACK_MODELS,
   capabilitiesForModel,
@@ -121,6 +122,7 @@ import {
   resolveAgyConsultSpec,
   resolveAgyModelEffort,
   resolveOrchestratorRoleModel,
+  resolveOtherPiModelConsult,
   thinkingLevelMapForModel,
   type AgyModelInfo,
   type AgyOrchestratorConfig,
@@ -287,21 +289,50 @@ interface ModelCache {
   models: AgyModelInfo[];
 }
 
+/** Pi 1.9.0+ adds optional `label`, `rank`, and `inputLimits` on ProviderModelConfig. */
+export type AgyProviderModelConfig = ProviderModelConfig & {
+  label?: string;
+  rank?: number;
+};
+
+/**
+ * Determine whether the active Pi model is authenticated via a subscription
+ * plan (e.g. `google-ai-ultra`, `openai-codex`, `anthropic` OAuth, `kimi-coding`),
+ * mirroring Pi's built-in footer `(sub)` badge detection.
+ */
+export function isModelUsingSubscription(
+  model: { provider: string } | undefined,
+  modelRegistry: { isUsingOAuth?: (model: any) => boolean } | undefined,
+): boolean {
+  if (!model) return false;
+  if (model.provider === "kimi-coding") return true;
+  try {
+    return Boolean(modelRegistry?.isUsingOAuth?.(model));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Default rates (USD per Mtok) feed pi's native cost calculation. Per-model
  * overrides belong in pi's own ~/.pi/agent/models.json under
  * providers.antigravity.modelOverrides — pi applies them over registered models.
  */
-export function toProviderModel(model: AgyModelInfo): ProviderModelConfig {
+export function toProviderModel(model: AgyModelInfo): AgyProviderModelConfig {
   const capabilities = capabilitiesForModel(model.id);
   const thinkingLevelMap = thinkingLevelMapForModel(model);
-  const reasoning = !isAgyOrchestratorModel(model.id) || model.supportedEfforts.length > 0;
+  const orchestrator = isAgyOrchestratorModel(model.id);
+  const reasoning = !orchestrator || model.supportedEfforts.length > 0;
   return {
     id: model.id,
     name: model.name,
+    // Keep direct models at default rank (0) so cross-provider search never penalizes them;
+    // label and rank orchestrator variants (1) so fuzzy `--model neon` / `--model gemini` prefers direct models.
+    ...(orchestrator ? { label: "orchestrator", rank: 1 } : {}),
     reasoning,
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
+    inputLimits: AGY_MODEL_INPUT_LIMITS,
     cost: pricingForModel(model.id),
     contextWindow: capabilities.contextWindow,
     maxTokens: capabilities.maxTokens,
@@ -968,6 +999,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
                 getSessionName?(): string | undefined;
               };
               const model = liveCtx.model ?? ctx.model;
+              const usingSubscription = isModelUsingSubscription(
+                model,
+                liveCtx.modelRegistry ?? ctx.modelRegistry,
+              );
               const memoized = footerContextMemo.read({
                 sessionId: sm.getSessionId(),
                 leafId: sm.getLeafId?.() ?? "",
@@ -982,6 +1017,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
                 cwd: sm.getCwd?.() ?? liveCtx.cwd,
                 sessionName: sm.getSessionName?.()?.trim(),
                 model,
+                usingSubscription,
                 thinkingLevel: pi.getThinkingLevel?.() ?? "off",
                 snapshot: memoized.snapshot,
                 footprint: memoized.footprint,
@@ -989,8 +1025,16 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
               };
             });
             if (state.stale) return [];
-            const { cwd, sessionName, model, thinkingLevel, snapshot, footprint, contextUsage } =
-              state.value;
+            const {
+              cwd,
+              sessionName,
+              model,
+              usingSubscription,
+              thinkingLevel,
+              snapshot,
+              footprint,
+              contextUsage,
+            } = state.value;
             const postCompactionEstimatedTokens =
               typeof contextUsage?.tokens === "number" &&
               Number.isFinite(contextUsage.tokens) &&
@@ -1026,6 +1070,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
               contextUsage,
               usageTotals: snapshot.usageTotals,
               latestCacheHitRate: snapshot.latestCacheHitRate,
+              usingSubscription,
               extensionStatuses: footerData.getExtensionStatuses(),
               theme,
             });
@@ -2258,6 +2303,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         isGrillActive,
         isSwarmActive,
         () => refreshOrchestratorState().config,
+        (modelId) => {
+          if (!activeSessionCtx) return undefined;
+          const probed = probeCtx(() =>
+            activeSessionCtx!.modelRegistry
+              .getAvailable()
+              .filter((m) => m.provider === "google-ai-ultra"),
+          );
+          if (probed.stale || probed.value.length === 0) return undefined;
+          const exact = probed.value.find((m) => m.id.toLowerCase() === modelId.toLowerCase());
+          const fallback = exact ?? probed.value[0];
+          return fallback ? `${fallback.provider}/${fallback.id}` : undefined;
+        },
       ),
     });
   };
@@ -5006,31 +5063,45 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     args: string,
     ctx: ExtensionCommandContext,
   ): Promise<boolean> => {
-    const trimmed = args.trim();
-    if (!trimmed) return false;
-    const spaceAt = trimmed.search(/\s/);
-    const token = (spaceAt < 0 ? trimmed : trimmed.slice(0, spaceAt)).toLowerCase();
-    const prompt = spaceAt < 0 ? "" : trimmed.slice(spaceAt).trim();
-    const match = listOtherPiModels(ctx.modelRegistry).find(
-      (m) => `${m.provider}/${m.id}`.toLowerCase() === token || m.id.toLowerCase() === token,
+    const resolved = resolveOtherPiModelConsult(
+      args,
+      currentCache.models,
+      listOtherPiModels(ctx.modelRegistry),
     );
-    if (!match) return false;
+    if (!resolved) return false;
+    const { model: match, thinkingLevel: targetThinking, prompt } = resolved;
 
     if (!prompt) {
-      if (ctx.model?.provider === match.provider && ctx.model?.id === match.id) {
-        ctx.ui.notify(`Already using ${match.provider}/${match.id}.`, "info");
+      const sameModel = ctx.model?.provider === match.provider && ctx.model?.id === match.id;
+      if (sameModel && (!targetThinking || pi.getThinkingLevel() === targetThinking)) {
+        ctx.ui.notify(
+          `Already using ${match.provider}/${match.id}${targetThinking ? ` (${targetThinking})` : ""}.`,
+          "info",
+        );
         return true;
       }
       try {
-        await pi.setModel(match);
-        ctx.ui.notify(`Switched model to ${match.provider}/${match.id}.`, "info");
+        if (!sameModel) {
+          await pi.setModel(match);
+        }
+        if (targetThinking) {
+          pi.setThinkingLevel(targetThinking);
+        }
+        ctx.ui.notify(
+          `Switched model to ${match.provider}/${match.id}${targetThinking ? ` (${targetThinking})` : ""}.`,
+          "info",
+        );
       } catch {
         ctx.ui.notify(`Cannot switch to ${match.provider}/${match.id}.`, "error");
       }
       return true;
     }
 
-    if (ctx.model?.provider === match.provider && ctx.model?.id === match.id) {
+    if (
+      ctx.model?.provider === match.provider &&
+      ctx.model?.id === match.id &&
+      (!targetThinking || pi.getThinkingLevel() === targetThinking)
+    ) {
       if (ctx.isIdle()) {
         pi.sendUserMessage(prompt);
       } else {
@@ -5039,7 +5110,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       return true;
     }
 
-    const label = `Consulted ${match.name || match.id}`;
+    const label = `Consulted ${match.name || match.id}${targetThinking ? ` (${targetThinking})` : ""}`;
     const message = `${prompt}\n${label}`;
     if (!ctx.isIdle()) {
       ctx.ui.notify("Wait for the current turn to finish before consulting another pi model.", "warning");
@@ -5049,13 +5120,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const restoreThinkingLevel = pi.getThinkingLevel();
     try {
       await pi.setModel(match);
+      if (targetThinking) {
+        pi.setThinkingLevel(targetThinking);
+      }
     } catch {
       ctx.ui.notify(`Cannot switch to ${match.provider}/${match.id}.`, "error");
       return true;
     }
     oneShotConsult = {
       modelId: match.id,
-      effort: undefined,
+      effort:
+        targetThinking && targetThinking !== "off" && targetThinking !== "minimal"
+          ? targetThinking
+          : undefined,
       restoreModel,
       restoreThinkingLevel,
     };

@@ -515,7 +515,7 @@ const makeRuntime = (
               const systemPrompt =
                 Boolean(executor.supportsNativeSystemPrompt) &&
                 !request.agent?.startsWith("pi-tools") &&
-                /<rules>[\s\S]*?<\/rules>/.test(strippedSystemPrompt)
+                /(?:<rules>[\s\S]*?<\/rules>|<codemode>[\s\S]*?<\/codemode>)/.test(strippedSystemPrompt)
                   ? `${PI_BRIDGE_ROUTING_NOTES}\n\n${strippedSystemPrompt}`
                   : strippedSystemPrompt;
               const systemPromptRelay = (

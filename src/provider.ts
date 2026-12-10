@@ -1203,6 +1203,54 @@ export function mapThinkingToEffort(level: ThinkingLevel | undefined): AgyEffort
   return "max";
 }
 
+const AGY_QUOTA_EXHAUSTION_PATTERN =
+  /\b(?:Individual quota reached|Usage Limit Reached|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
+
+const AGY_AUTH_ERROR_PATTERN =
+  /\b(?:unauthenticated|authentication required|not logged in|invalid_grant|token expired|login required|unauthorized)\b|\b(?:http|status|code)\s*401\b/i;
+
+export interface ClassifyAgyErrorOptions {
+  /** Optional available `google-ai-ultra/<id>` model to suggest when Antigravity quota runs out. */
+  ultraFallbackModel?: string;
+}
+
+/**
+ * Normalize an agy error into an actionable, Pi-retry-aware message:
+ * - Context overflows get the `context_length_exceeded:` prefix so Pi triggers compaction.
+ * - Long-window quota exhaustion includes `quota exceeded` so Pi's `isRetryableAssistantError`
+ *   fails fast instead of burning backoff retries on a 5-hour/weekly cap, and suggests
+ *   `/agy-usage` (plus `google-ai-ultra/<model>` when signed in).
+ * - Auth/session expiry errors fail fast with a `/agy-login` hint.
+ * - Transient 429/capacity/network errors pass through untouched so Pi retries them normally.
+ */
+export function classifyAgyErrorMessage(
+  rawMessage: string,
+  options: ClassifyAgyErrorOptions = {},
+): string {
+  const trimmed = rawMessage.trim();
+  if (!trimmed) return "agy reported an error for this turn.";
+  if (OVERFLOW_PATTERN.test(trimmed)) {
+    return /^context_length_exceeded:/i.test(trimmed)
+      ? trimmed
+      : `context_length_exceeded: ${trimmed}`;
+  }
+  if (trimmed.includes("permission check failed for command")) {
+    return `${trimmed} (add an allow-rule such as command(*) to permissions.allow in ~/.gemini/antigravity-cli/settings.json for autonomous agy turns)`;
+  }
+  if (AGY_QUOTA_EXHAUSTION_PATTERN.test(trimmed)) {
+    const base = /\bquota exceeded\b/i.test(trimmed) ? trimmed : `Quota exceeded: ${trimmed}`;
+    const cleanBase = base.replace(/[.]+$/, "");
+    const hint = options.ultraFallbackModel
+      ? `Run /agy-usage to check reset times, or switch to ${options.ultraFallbackModel} (separate Google AI Ultra allowance).`
+      : "Run /agy-usage to check reset times or switch models with /m.";
+    return `${cleanBase}. ${hint}`;
+  }
+  if (AGY_AUTH_ERROR_PATTERN.test(trimmed)) {
+    return `${trimmed.replace(/[.]+$/, "")}. Run /agy-login to sign in again.`;
+  }
+  return trimmed;
+}
+
 let replayCallSeq = 0;
 
 /** Terminal message for a turn whose controller closed without a result. */
@@ -1432,6 +1480,8 @@ export function streamAntigravity(
   isSwarmActive?: () => boolean,
   /** Optional custom Planner/Executor overrides for Orchestrator models. */
   getOrchestratorConfig?: () => AgyOrchestratorConfig | undefined,
+  /** Optional lookup returning a signed-in `google-ai-ultra/<model>` fallback when Antigravity hits quota. */
+  resolveUltraFallback?: (modelId: string) => string | undefined,
 ) {
   let hadBoostInConversation = false;
   let hadTeamworkInConversation = false;
@@ -1508,11 +1558,10 @@ export function streamAntigravity(
       };
 
       const fail = (message: string) => {
-        const hint = message.includes("permission check failed for command")
-          ? " — add an allow-rule (e.g. command(*)) to permissions.allow in ~/.gemini/antigravity-cli/settings.json for autonomous agy turns"
-          : "";
         output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-        output.errorMessage = `${message}${hint}`;
+        output.errorMessage = classifyAgyErrorMessage(message, {
+          ultraFallbackModel: resolveUltraFallback?.(model.id),
+        });
         stopPacing();
         clearTurn();
         stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -2702,10 +2751,14 @@ export function streamAntigravity(
               // complete `response`. Ignore stale historical errors when this turn
               // actually completed with a response.
               const trimmedError = activity.error?.trim() ?? "";
+              const matchedPriorError =
+                Boolean(trimmedError) &&
+                (priorAssistantErrors.has(trimmedError) ||
+                  Array.from(priorAssistantErrors).some((prev) => prev.includes(trimmedError)));
               const staleHistoricalError =
                 !earlyTermination &&
                 Boolean(trimmedError) &&
-                ((hasResponse && priorAssistantErrors.has(trimmedError)) ||
+                ((hasResponse && matchedPriorError) ||
                   (Boolean(activity.response?.trim()) &&
                     /\bIndividual quota reached\b/i.test(trimmedError)));
 
@@ -2718,9 +2771,11 @@ export function streamAntigravity(
                 const aborted =
                   options?.signal?.aborted || activity.finishedReason === "interrupted";
                 output.stopReason = aborted ? "aborted" : "error";
-                output.errorMessage = OVERFLOW_PATTERN.test(message)
-                  ? `context_length_exceeded: ${message}`
-                  : message;
+                output.errorMessage = aborted
+                  ? message
+                  : classifyAgyErrorMessage(message, {
+                      ultraFallbackModel: resolveUltraFallback?.(model.id),
+                    });
                 stream.push({ type: "error", reason: output.stopReason, error: output });
               } else {
                 output.stopReason = "stop";

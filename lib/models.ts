@@ -428,6 +428,24 @@ export function pricingForModel(modelId: string): ModelPricing {
  * Pi scheduling window, deliberately larger than agy's private ~185k working
  * window. agy owns and persists its native context compaction.
  */
+/**
+ * Standard multimodal request & image auto-resize metadata matching Pi 1.9.0's
+ * native Gemini / Claude providers so `read` and toolResult image normalization
+ * downscale oversized images cleanly before ACP/base64 transport.
+ */
+export const AGY_MODEL_INPUT_LIMITS = {
+  maxRequestBytes: 104_857_600,
+  images: {
+    maxPerRequest: 3600,
+    resize: {
+      maxWidth: 2000,
+      maxHeight: 2000,
+      maxBytes: 4_718_592,
+      jpegQuality: 80,
+    },
+  },
+} as const;
+
 export const AGY_PI_SCHEDULING_CONTEXT_WINDOW = 1_000_000;
 
 export function capabilitiesForModel(modelId: string): ModelCapabilities {
@@ -713,6 +731,113 @@ export function formatConsultCompactionWarning(
   }
   if (contextTokens <= targetContextWindow - reserveTokens) return "";
   return ` · ⚠ will compact (${formatCompactTokenCount(contextTokens)}/${formatCompactTokenCount(targetContextWindow)})`;
+}
+
+export type PiConsultThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface OtherPiModelLike {
+  provider: string;
+  id: string;
+  name?: string;
+}
+
+export interface ResolvedOtherPiModelConsult<T extends OtherPiModelLike = OtherPiModelLike> {
+  model: T;
+  thinkingLevel?: PiConsultThinkingLevel;
+  prompt: string;
+}
+
+function parsePiConsultThinkingSuffix(token: string | undefined): PiConsultThinkingLevel | undefined {
+  switch (token?.trim().toLowerCase()) {
+    case "off":
+      return "off";
+    case "minimal":
+      return "minimal";
+    case "1":
+    case "low":
+      return "low";
+    case "2":
+    case "mid":
+    case "medium":
+      return "medium";
+    case "3":
+    case "high":
+      return "high";
+    case "4":
+    case "xhigh":
+    case "extra":
+      return "xhigh";
+    case "max":
+      return "max";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Resolve `/m <provider>/<model>[:effort] [prompt]` or non-colliding bare
+ * `/m <model>[:effort] [prompt]` against non-antigravity Pi models.
+ *
+ * Bare model IDs that also exist on `antigravity` (e.g. `gemini-4-neon`,
+ * `gemini-4-hydrogen`, `gemini-4-carbon`, which `google-ai-ultra` shares)
+ * intentionally return `undefined` so `antigravity` stays the default unless
+ * the caller qualifies the provider (`google-ai-ultra/gemini-4-neon`).
+ */
+export function resolveOtherPiModelConsult<T extends OtherPiModelLike>(
+  args: string,
+  agyModels: readonly AgyModelInfo[],
+  otherModels: readonly T[],
+): ResolvedOtherPiModelConsult<T> | undefined {
+  const trimmed = args.trim();
+  if (!trimmed) return undefined;
+  const spaceAt = trimmed.search(/\s/);
+  const rawToken = spaceAt < 0 ? trimmed : trimmed.slice(0, spaceAt);
+  const prompt = spaceAt < 0 ? "" : trimmed.slice(spaceAt).trim();
+
+  const lowerRaw = rawToken.toLowerCase();
+  let modelToken = rawToken;
+  let thinkingLevel: PiConsultThinkingLevel | undefined;
+
+  const colonIdx = rawToken.lastIndexOf(":");
+  if (colonIdx > 0) {
+    const parsedLevel = parsePiConsultThinkingSuffix(rawToken.slice(colonIdx + 1));
+    if (parsedLevel) {
+      modelToken = rawToken.slice(0, colonIdx);
+      thinkingLevel = parsedLevel;
+    }
+  }
+
+  const lowerModel = modelToken.toLowerCase();
+  if (lowerRaw.includes("/")) {
+    if (lowerRaw.startsWith("antigravity/")) return undefined;
+    const exactRaw = otherModels.find(
+      (m) => `${m.provider}/${m.id}`.toLowerCase() === lowerRaw,
+    );
+    if (exactRaw) return { model: exactRaw, prompt };
+    if (thinkingLevel) {
+      const exactStripped = otherModels.find(
+        (m) => `${m.provider}/${m.id}`.toLowerCase() === lowerModel,
+      );
+      if (exactStripped) return { model: exactStripped, thinkingLevel, prompt };
+    }
+    return undefined;
+  }
+
+  // Bare token: never hijack IDs or aliases owned by antigravity.
+  if (
+    CONSULT_MODEL_ALIASES[lowerModel] !== undefined ||
+    agyModels.some((m) => m.id.toLowerCase() === lowerModel)
+  ) {
+    return undefined;
+  }
+
+  const exactBare = otherModels.find((m) => m.id.toLowerCase() === lowerRaw);
+  if (exactBare) return { model: exactBare, prompt };
+  if (thinkingLevel) {
+    const bareStripped = otherModels.find((m) => m.id.toLowerCase() === lowerModel);
+    if (bareStripped) return { model: bareStripped, thinkingLevel, prompt };
+  }
+  return undefined;
 }
 
 export function extractAgyConsultFooter(

@@ -11,7 +11,7 @@ export function piToolsAgentPrompt(serverName: string): string {
     "# System Prompt",
     "You are the agent for the current Pi coding session. Complete the user request using Pi tools.",
     `Your tools are provided by the MCP server ${serverName}. Use the exact MCP tool names and schemas it exposes.`,
-    "Session instructions refer to tools by their short names (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `ask_user_question`, `codemode`); map them to the `pi__*` tools exposed by this bridge (`pi__read`, `pi__bash`, `pi__edit`, `pi__write`, `pi__grep`, `pi__find`, `pi__ls`, `pi__ask_user_question`, `pi__codemode`).",
+    "Session instructions refer to tools by their short names (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `ask_user_question`, `codemode`); map them to the `pi__*` tools exposed by this bridge (`pi__read`, `pi__bash`, `pi__edit`, `pi__write`, `pi__grep`, `pi__find`, `pi__ls`, `pi__ask_user_question`, `pi__codemode`). When a `<codemode>` section is present, run its scripts and `await api(...)` tool/MCP lookups through `pi__codemode`.",
     "Use the Pi bridge for file access, editing, commands, batching (`pi__codemode`), web access, skills, and user questionnaires (`pi__ask_user_question`). Never call native `ask_question` because headless mode auto-settles it without waiting for the user.",
     "Prefer `pi__read` for text and code files; for local image files (or if an MCP image result is offloaded to disk), use native `read_file` or `view_file` so the image stays directly visible in your model context.",
     "Pi background work belongs to Pi tools; use the bridged tools to inspect or manage it.",
@@ -191,7 +191,7 @@ export interface PiDocsPaths {
  * block: they keep their own instructions.
  */
 export const PI_BRIDGE_ROUTING_NOTES = [
-  "- Tool routing: When bridged `pi__*` MCP tools (`pi__read`, `pi__edit`, `pi__write`, `pi__bash`, `pi__grep`, `pi__find`, `pi__ls`, `pi__ask_user_question`, `pi__codemode`) are available, map short tool names in `<rules>` (`read`, `edit`, `write`, `bash`, `ask_user_question`, `codemode`) to their `pi__*` equivalents.",
+  "- Tool routing: When bridged `pi__*` MCP tools (`pi__read`, `pi__edit`, `pi__write`, `pi__bash`, `pi__grep`, `pi__find`, `pi__ls`, `pi__ask_user_question`, `pi__codemode`) are available, map short tool names in `<rules>` and `<codemode>` (`read`, `edit`, `write`, `bash`, `ask_user_question`, `codemode`) to their `pi__*` equivalents (run `<codemode>` scripts and `await api(...)` lookups through `pi__codemode`).",
   "- Images & questions: Use `pi__read` for text/code files and native `read_file` or `view_file` for local/offloaded image files so images stay directly visible in context. Never call headless native `ask_question` (it auto-settles without waiting); use `pi__ask_user_question` when available or ask directly in Markdown.",
 ].join("\n");
 
@@ -215,11 +215,11 @@ export function buildAgyRelayedInstructions(piDocs: PiDocsPaths): string {
 /** Format session instructions for CLI executors that lack a separate system-prompt channel. */
 export function piSystemInstructionsPrompt(instructions: string): string {
   const relayed = stripPiToolInventory(instructions);
-  const hasPiRules = /<rules>[\s\S]*?<\/rules>/.test(relayed);
+  const hasPiToolSections = /(?:<rules>[\s\S]*?<\/rules>|<codemode>[\s\S]*?<\/codemode>)/.test(relayed);
   return [
     "<session_instructions>",
     "Apply the following session rules and project context for this turn (superseding any earlier `<session_instructions>` block in this conversation while keeping native system rules intact).",
-    ...(hasPiRules ? [PI_BRIDGE_ROUTING_NOTES] : []),
+    ...(hasPiToolSections ? [PI_BRIDGE_ROUTING_NOTES] : []),
     relayed ||
       "No additional session instructions are active for this turn.",
     "</session_instructions>",
