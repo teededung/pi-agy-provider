@@ -41,6 +41,8 @@ export interface PersistedAgyConversation {
   usage: AgyUsage;
   /** Most recent observed model context footprint (input + cache read). */
   contextTokens?: number;
+  /** Latest step-keyed ACP messageId (`agy >= 1.5.28`) for per-turn mid-branch `session/fork`. */
+  lastMessageId?: string;
 }
 
 export interface PersistedAgyReset {
@@ -154,6 +156,9 @@ export function parsePersistedAgyState(value: unknown): PersistedAgyState | unde
   if (record.contextTokens !== undefined && !isNonNegativeNumber(record.contextTokens)) {
     return undefined;
   }
+  if (record.lastMessageId !== undefined && !isBoundedString(record.lastMessageId, 256)) {
+    return undefined;
+  }
   return {
     version: 1,
     kind: "conversation",
@@ -166,6 +171,7 @@ export function parsePersistedAgyState(value: unknown): PersistedAgyState | unde
     turns: record.turns as number,
     usage,
     contextTokens: record.contextTokens as number | undefined,
+    ...(record.lastMessageId ? { lastMessageId: record.lastMessageId as string } : {}),
   };
 }
 
@@ -584,6 +590,102 @@ export function restorableTreeAgyConversation(
     if (!matched) continue;
     if (isUndiverged(candidate.path, candidate.markerId, matched.state.conversationId)) {
       return { state: matched.state, needsReanchor: true };
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Find a mid-branch `agy` conversation fork point after `/tree` rewinds away
+ * from the active tip (when `restorableTreeAgyConversation` returns `undefined`
+ * because later turns exist on sibling or child branches).
+ *
+ * Requires `lastMessageId` (recorded by `agy >= 1.5.28` ACP updates) so the
+ * caller can fork natively right after the target turn via `session/fork`
+ * `_meta.jetbrains.air.fork.messageId`.
+ */
+export function forkableTreeAgyConversation(
+  allEntries: readonly SessionEntry[],
+  branch: readonly SessionEntry[],
+  sessionId: string,
+  cwd: string,
+  toolMode: AgyToolMode = "native",
+  bridgeServer?: string,
+): (PersistedAgyConversation & { lastMessageId: string }) | undefined {
+  if (branch.length === 0) return undefined;
+
+  // Location A: compatible conversation state marker already lies at the tip of `branch`.
+  const direct = findCompatibleTipConversationWithIndex(
+    branch,
+    cwd,
+    toolMode,
+    bridgeServer,
+    (markerSessionId) => markerSessionId === sessionId,
+  );
+  if (direct?.state.lastMessageId) {
+    return { ...direct.state, lastMessageId: direct.state.lastMessageId };
+  }
+
+  // Location B: hidden `pi-agy-conversation-state` marker sits directly below the last
+  // context-changing entry of `branch` (typical when clicking a visible assistant message in `/tree`).
+  let anchorIndex = -1;
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (isContextChangingEntry(entry)) {
+      anchorIndex = index;
+      break;
+    }
+    if (isConversationStateEntry(entry)) return undefined;
+  }
+  if (anchorIndex < 0) return undefined;
+  const anchorId = getEntryId(branch[anchorIndex]);
+  if (!anchorId) return undefined;
+
+  const childrenByParent = new Map<string, SessionEntry[]>();
+  for (const entry of allEntries) {
+    const parentId = getEntryParentId(entry);
+    if (!parentId) continue;
+    let children = childrenByParent.get(parentId);
+    if (!children) {
+      children = [];
+      childrenByParent.set(parentId, children);
+    }
+    children.push(entry);
+  }
+
+  const prefix = branch.slice(0, anchorIndex + 1);
+  const candidates: SessionEntry[][] = [];
+  const stack: Array<{ id: string; tail: SessionEntry[] }> = [{ id: anchorId, tail: [] }];
+  const visited = new Set<string>([anchorId]);
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const child of childrenByParent.get(current.id) ?? []) {
+      const childId = getEntryId(child);
+      if (!childId || visited.has(childId)) continue;
+      visited.add(childId);
+      if (isContextChangingEntry(child)) continue;
+      if (isConversationStateEntry(child)) {
+        const parsed = parsePersistedAgyState(child.data);
+        if (!parsed || parsed.kind === "reset") continue;
+        candidates.push([...prefix, ...current.tail, child]);
+        stack.push({ id: childId, tail: [...current.tail, child] });
+        continue;
+      }
+      stack.push({ id: childId, tail: [...current.tail, child] });
+    }
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const matched = findCompatibleTipConversationWithIndex(
+      candidates[i]!,
+      cwd,
+      toolMode,
+      bridgeServer,
+      (markerSessionId) => markerSessionId === sessionId,
+    );
+    if (matched?.state.lastMessageId) {
+      return { ...matched.state, lastMessageId: matched.state.lastMessageId };
     }
   }
 

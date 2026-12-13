@@ -65,10 +65,12 @@ import {
 } from "./lib/agy-children.ts";
 import {
   checkAgyBinary,
+  checkAgyLoginStatus,
   isBelowRecommendedAgy,
   MIN_AGY_VERSION,
   RECOMMENDED_AGY_VERSION,
   runAgyCommand,
+  runAgyLogoutCommand,
   supportsAgyUpdateSteps,
 } from "./lib/agy-diagnostics.ts";
 import {
@@ -155,6 +157,7 @@ import {
   AGY_GOAL_STATE_ENTRY,
   agyConversationExists,
   forkableAgyConversation,
+  forkableTreeAgyConversation,
   isSameBranchTipTreeNavigation,
   needsAgyStateReanchor,
   restorableAgyConversation,
@@ -923,7 +926,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     conversationId: string;
     modelId: string;
     turns: number;
-  }): string => `${state.conversationId}:${state.modelId}:${state.turns}`;
+    lastMessageId?: string;
+  }): string => `${state.conversationId}:${state.modelId}:${state.turns}:${state.lastMessageId ?? ""}`;
 
   /**
    * Every session-bound getter on a stale ctx throws once pi invalidates the
@@ -1201,6 +1205,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       turns: snapshot.turns,
       usage: snapshot.conversationUsage,
       contextTokens: observedContextTokens,
+      ...(snapshot.lastMessageId ? { lastMessageId: snapshot.lastMessageId } : {}),
     };
     const key = conversationStateKey(state);
     if (
@@ -2807,7 +2812,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       if (forkable && (await agyConversationExists(forkable.conversationId))) {
         const forkedConversationId = await runAntigravity(
           runtime,
-          service.forkSession({ conversationId: forkable.conversationId, cwd: ctx.cwd }),
+          service.forkSession({
+            conversationId: forkable.conversationId,
+            cwd: ctx.cwd,
+            ...(forkable.lastMessageId ? { forkMessageId: forkable.lastMessageId } : {}),
+          }),
         ).catch(() => undefined);
         if (forkedConversationId) {
           nativeForkedState = {
@@ -2846,6 +2855,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           cwd: compatibleRestore.cwd,
           turns: compatibleRestore.turns,
           usage: compatibleRestore.usage,
+          ...(compatibleRestore.lastMessageId
+            ? { lastMessageId: compatibleRestore.lastMessageId }
+            : {}),
         }),
       );
       observedContextTokens = compatibleRestore.contextTokens;
@@ -3003,10 +3015,45 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             currentBridgeServer,
           )
         : undefined;
-    const compatibleTreeRestore =
+    let compatibleTreeRestore =
       treeCandidate && (await agyConversationExists(treeCandidate.state.conversationId))
         ? treeCandidate
         : undefined;
+
+    if (!compatibleTreeRestore && !event.summaryEntry && provider === "antigravity") {
+      // Mid-branch `/tree` rewind: when agy >= 1.5.28 recorded a step-keyed `lastMessageId`
+      // on the target turn, fork natively at that exact turn via `_meta.jetbrains.air.fork`
+      // so native tool traces and prompt cache up to that turn are preserved.
+      const midForkCandidate = forkableTreeAgyConversation(
+        allEntries,
+        branch,
+        sessionId,
+        cwd,
+        getToolMode(),
+        currentBridgeServer,
+      );
+      if (midForkCandidate && (await agyConversationExists(midForkCandidate.conversationId))) {
+        const forkedConversationId = await runAntigravity(
+          runtime,
+          service.forkSession({
+            conversationId: midForkCandidate.conversationId,
+            cwd,
+            forkMessageId: midForkCandidate.lastMessageId,
+          }),
+        ).catch(() => undefined);
+        if (forkedConversationId) {
+          compatibleTreeRestore = {
+            state: {
+              ...midForkCandidate,
+              sessionId,
+              conversationId: forkedConversationId,
+              bridgeServer: currentBridgeServer,
+            },
+            needsReanchor: true,
+          };
+        }
+      }
+    }
 
     if (compatibleTreeRestore) {
       const restoredState: PersistedAgyConversation = {
@@ -3026,6 +3073,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             cwd: restoredState.cwd,
             turns: restoredState.turns,
             usage: restoredState.usage,
+            ...(restoredState.lastMessageId
+              ? { lastMessageId: restoredState.lastMessageId }
+              : {}),
           }),
         );
         observedContextTokens = restoredState.contextTokens;
@@ -4063,16 +4113,31 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const tokens = args.trim().split(/\s+/).filter(Boolean);
       const first = tokens[0]?.toLowerCase();
       if (first === "status") {
-        const snap = await runAntigravity(runtime, service.snapshot);
+        const [snap, loginStatus] = await Promise.all([
+          runAntigravity(runtime, service.snapshot),
+          checkAgyLoginStatus(),
+        ]);
         const methods = snap.executor.authMethods;
-        ctx.ui.notify(
-          methods?.length
-            ? `antigravity ACP auth methods:\n${methods
-                .map((m) => `• ${m.id}: ${m.name}${m.description ? ` (${m.description})` : ""}`)
-                .join("\n")}`
-            : `antigravity: ACP auth methods (${DEFAULT_ACP_AUTH_METHODS.filter((m) => m !== "status" && m !== "logout" && m !== "switch").join(", ")}). Run "/agy-login [method|switch|logout]" to authenticate.`,
-          "info",
-        );
+        const lines: string[] = [];
+        if (loginStatus) {
+          lines.push(
+            loginStatus.signedIn
+              ? `account: ${loginStatus.email ?? loginStatus.raw}${loginStatus.method ? ` (${loginStatus.method})` : ""}`
+              : `account: ${loginStatus.raw}`,
+          );
+        }
+        if (methods?.length) {
+          lines.push(
+            `antigravity ACP auth methods:\n${methods
+              .map((m) => `• ${m.id}: ${m.name}${m.description ? ` (${m.description})` : ""}`)
+              .join("\n")}`,
+          );
+        } else {
+          lines.push(
+            `antigravity: ACP auth methods (${DEFAULT_ACP_AUTH_METHODS.filter((m) => m !== "status" && m !== "logout" && m !== "switch").join(", ")}). Run "/agy-login [method|switch|logout]" to authenticate.`,
+          );
+        }
+        ctx.ui.notify(lines.join("\n"), "info");
         return;
       }
       if (first === "logout") {
@@ -4086,8 +4151,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             "info",
           );
         } catch (error) {
+          const cliLogout = await runAgyLogoutCommand();
+          if (cliLogout.ok) {
+            await resetSessionAfterAuthChange(ctx);
+            ctx.ui.notify(
+              cliLogout.output
+                ? `antigravity: ${cliLogout.output}`
+                : "antigravity: logged out via `agy logout`; session reset cleanly.",
+              "info",
+            );
+            return;
+          }
           ctx.ui.notify(
-            `antigravity: ACP logout failed (${
+            `antigravity: logout failed (${
               error instanceof Error ? error.message : String(error)
             }).`,
             "error",
@@ -4174,7 +4250,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         );
         if (isBelowRecommendedAgy(binary.version)) {
           lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP audio/video/PDF, >64-step compaction/tool-map fix, HTTP MCP, 5m stream timeout, fork/usage fixes); run \`agy update\`.`,
+            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP turnUsage, per-turn fork, agy login --status/logout, usage/quota fixes, multimodal, HTTP MCP); run \`agy update\`.`,
+          );
+        }
+        const loginStatus = await checkAgyLoginStatus({ binary: binary.binary });
+        if (loginStatus) {
+          lines.push(
+            loginStatus.signedIn
+              ? `auth: ${loginStatus.email ?? loginStatus.raw}${loginStatus.method ? ` (${loginStatus.method})` : ""}`
+              : `auth: ${loginStatus.raw}`,
           );
         }
       } else {
@@ -4271,6 +4355,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             executor.acpCapabilities.autoReview ? "auto-review" : undefined,
             executor.acpCapabilities.sessionFork ? "fork" : undefined,
             executor.acpCapabilities.logout ? "logout" : undefined,
+            executor.acpCapabilities.turnUsage ? "turn-usage" : undefined,
           ].filter(Boolean);
           lines.push(`acp capabilities: ${capList.join(", ") || "none"}`);
         }

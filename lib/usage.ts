@@ -24,7 +24,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 import {
   checkAgyBinary,
+  checkAgyLoginStatus,
   getAgyBinary,
+  supportsAgyLoginSubcommand,
   supportsAgyUsageSubcommand,
 } from "./agy-diagnostics.ts";
 
@@ -46,7 +48,10 @@ export interface AgyUsageBucket {
   name: string;
   description?: string;
   window: string;
-  remainingFraction: number;
+  /** Omitted by `agy >= 1.5.28` when quota remaining info is unavailable. */
+  remainingFraction?: number;
+  /** Count-based remaining quota reported by `agy >= 1.5.29` when a bucket tracks discrete units instead of a fraction. */
+  remainingAmount?: number;
   resetTime?: string;
 }
 
@@ -120,13 +125,15 @@ function parseBucket(value: unknown): AgyUsageBucket | undefined {
   const name = asString(rec.name) ?? asString(rec.id);
   const remaining =
     asNumber(rec.remaining_fraction) ?? asNumber(rec.remainingFraction) ?? asNumber(rec.remaining);
-  if (!id || !name || remaining === undefined) return undefined;
+  const remainingAmount = asNumber(rec.remaining_amount) ?? asNumber(rec.remainingAmount);
+  if (!id || !name) return undefined;
   return {
     id,
     name,
     description: asString(rec.description),
     window: asString(rec.window) ?? id,
-    remainingFraction: remaining,
+    ...(remaining !== undefined ? { remainingFraction: remaining } : {}),
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
     resetTime: asString(rec.reset_time) ?? asString(rec.resetTime),
   };
 }
@@ -263,8 +270,12 @@ export function sortUsageBuckets(buckets: readonly AgyUsageBucket[]): AgyUsageBu
 
 function formatBucket(bucket: AgyUsageBucket, now: Date): string {
   const label = `${usageWindowLabel(bucket)}:`.padEnd(LABEL_COLUMN);
-  const percent = remainingPercent(bucket.remainingFraction);
-  const parts = [`${usageBar(bucket.remainingFraction)} ${percent}% left`];
+  const parts =
+    bucket.remainingFraction !== undefined
+      ? [`${usageBar(bucket.remainingFraction)} ${remainingPercent(bucket.remainingFraction)}% left`]
+      : bucket.remainingAmount !== undefined
+        ? [`${Math.max(0, Math.round(bucket.remainingAmount))} remaining`]
+        : ["quota info unavailable"];
   const reset = bucket.resetTime ? formatReset(bucket.resetTime, now) : undefined;
   const remaining = bucket.resetTime ? formatRemaining(bucket.resetTime, now) : undefined;
   if (remaining && reset) parts.push(`resets in ${remaining} (${reset})`);
@@ -279,6 +290,12 @@ export function formatAgyUsageReport(report: AgyUsageReport, now: Date = new Dat
     .map((group) => {
       const buckets = sortUsageBuckets(group.buckets);
       const lines = [group.name];
+      if (buckets.length === 0 && group.description) {
+        for (const descLine of group.description.split(/\r?\n/)) {
+          const trimmed = descLine.trim();
+          if (trimmed) lines.push(`  ${trimmed}`);
+        }
+      }
       for (let i = 0; i < buckets.length; i++) {
         if (i > 0) lines.push("");
         lines.push(formatBucket(buckets[i], now));
@@ -491,12 +508,16 @@ function runRawAgyUsageFetch(
   return (async () => {
     let binary = options.binary;
     let useSubcommand = false;
+    let canUseLoginStatus = false;
     if (!binary && !options.execFileOverride) {
       const checked = await checkAgyBinary();
       if (checked.ok) {
         binary = checked.binary;
         useSubcommand = Boolean(
           checked.development || supportsAgyUsageSubcommand(checked.version),
+        );
+        canUseLoginStatus = Boolean(
+          checked.development || supportsAgyLoginSubcommand(checked.version),
         );
       } else {
         binary = await getAgyBinary();
@@ -544,6 +565,13 @@ function runRawAgyUsageFetch(
           if (email) report.accountEmail = email;
         } catch {
           // Best-effort email extraction; quota report remains valid without it.
+        }
+      }
+      if (!report.accountEmail && canUseLoginStatus && !signal.aborted) {
+        const loginStatus = await checkAgyLoginStatus({ binary, signal });
+        if (loginStatus) {
+          report.accountEmailChecked = true;
+          if (loginStatus.email) report.accountEmail = loginStatus.email;
         }
       }
       if (cachePath) writeCachedAgyUsage(report, Date.now(), cachePath);

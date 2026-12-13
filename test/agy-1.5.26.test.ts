@@ -139,7 +139,7 @@ function createHttpMcpFakeAcpSpawn() {
 }
 
 test("agy 1.5.26: diagnostics version gates and RECOMMENDED_AGY_VERSION", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.27");
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.30");
   assert.equal(supportsAgySystemProxy("1.5.24"), false);
   assert.equal(supportsAgySystemProxy("1.5.25"), true);
   assert.equal(supportsAgySystemProxy("1.5.26"), true);
@@ -324,6 +324,7 @@ test("agy 1.5.26: buildAcpAgyArgs and AgyAcpDriverSession preload Pi bridge via 
     autoReview: true,
     sessionFork: true,
     logout: true,
+    turnUsage: false,
   });
 
   // Native mode on 1.5.26: sends mcpServers over ACP and omits mcpDirectory from additionalDirectories

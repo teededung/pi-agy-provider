@@ -58,6 +58,7 @@ import {
   checkAgyBinary,
   formatAgyInstallHint,
   supportsAgyHttpMcp,
+  supportsAgyPerTurnFork,
 } from "./agy-diagnostics.ts";
 import {
   AgyDriverSession,
@@ -251,6 +252,7 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
           autoReview: this.#client.supportsAutoReview(),
           sessionFork: this.#client.supportsSessionFork(),
           logout: this.#client.supportsLogout(),
+          turnUsage: this.#client.supportsTurnUsage(),
         }
       : undefined;
     return {
@@ -344,27 +346,58 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
   async forkSession(options: {
     conversationId: string;
     cwd: string;
+    forkMessageId?: string;
     signal?: AbortSignal;
+    /** Test seam: override process spawning for ACP fork tests. */
+    spawnOverride?: typeof spawn;
+    /** Test seam: override detected agy version for version-gate tests. */
+    binaryVersionOverride?: string;
   }): Promise<string | undefined> {
     if (this.#shutdown || this.#legacyDriver) return undefined;
-    const binaryInfo = await checkAgyBinary();
-    if (!binaryInfo.ok) return undefined;
-    const sem = valid(binaryInfo.version);
-    if (!binaryInfo.development && (!sem || !gte(sem, MIN_ACP_AGY_VERSION))) {
+    let binary = "agy";
+    let version: string;
+    let development = false;
+    let revision: string | undefined;
+    if (options.binaryVersionOverride) {
+      version = options.binaryVersionOverride;
+    } else {
+      const binaryInfo = await checkAgyBinary();
+      if (!binaryInfo.ok) return undefined;
+      binary = binaryInfo.binary;
+      version = binaryInfo.version;
+      development = binaryInfo.development;
+      revision = binaryInfo.revision;
+    }
+    const sem = valid(version);
+    if (!development && (!sem || !gte(sem, MIN_ACP_AGY_VERSION))) {
+      return undefined;
+    }
+    // Per-turn `session/fork` (`_meta.jetbrains.air.fork.messageId`) requires agy >= 1.5.28.
+    // On older agy builds, refuse mid-branch forkMessageId cleanly so callers fall back to
+    // Pi history bootstrap instead of silently cloning the full tip conversation.
+    const forkMessageId = options.forkMessageId?.trim() || undefined;
+    if (forkMessageId && !development && !supportsAgyPerTurnFork(version)) {
       return undefined;
     }
     if (!this.#child || !this.#client) {
-      this.#spawnProcess({
-        binary: binaryInfo.binary,
-        binaryVersion: binaryInfo.version,
-        binaryRevision: binaryInfo.revision,
-        cwd: options.cwd,
-      });
+      this.#spawnProcess(
+        {
+          binary,
+          binaryVersion: version,
+          binaryRevision: revision,
+          cwd: options.cwd,
+        },
+        options.spawnOverride,
+      );
     }
     await this.#client!.initialize(options.signal);
     if (!this.#client!.supportsSessionFork()) return undefined;
     const forked = await this.#client!.forkSession(
-      { sessionId: options.conversationId, cwd: options.cwd },
+      {
+        sessionId: options.conversationId,
+        cwd: options.cwd,
+        ...(forkMessageId ? { forkMessageId } : {}),
+      },
       options.signal,
     );
     // Release the idle in-memory handle so the first turn resumes with live MCP bridge servers.
@@ -1505,7 +1538,7 @@ async function awaitTurnExecution(
   }
 
   const sqliteStepUsage = thoughtTracker.lastTurnStepUsage;
-  const turnUsage = acpUsageToAgyUsage(promptResponse);
+  const turnUsage = acpUsageToAgyUsage(promptResponse) ?? normalizer.lastTurnUsage();
   if (sqliteStepUsage) {
     // SQLite `PLANNER_RESPONSE` steps already emitted exact per-step `{ type: "usage" }`
     // activities via `thoughtTracker.sync()`. Record the latest step's context footprint

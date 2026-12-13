@@ -114,7 +114,7 @@ function createMultimodalFakeAcpSpawn(options?: {
 }
 
 test("agy 1.5.27: RECOMMENDED_AGY_VERSION and supportsAgyAcpMultimodal gate", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.27");
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.30");
   assert.equal(supportsAgyAcpMultimodal("1.5.26"), false);
   assert.equal(supportsAgyAcpMultimodal("1.5.27"), true);
   assert.equal(supportsAgyAcpMultimodal("1.6.0"), true);

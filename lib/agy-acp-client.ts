@@ -125,6 +125,7 @@ export interface AcpInitializeResponse {
         tier?: boolean;
         systemPrompt?: { append?: boolean };
         autoReview?: boolean;
+        turnUsage?: boolean;
       };
     };
   };
@@ -1192,6 +1193,7 @@ export class AcpTurnNormalizer {
   #lastStepWarning: string | undefined;
   #lastContextUsed: number | undefined;
   #usageInferenceCount = 0;
+  #lastTurnUsage: AgyUsage | undefined;
 
   constructor(outcome: AgyTurnOutcome) {
     this.#outcome = outcome;
@@ -1207,6 +1209,9 @@ export class AcpTurnNormalizer {
 
     switch (kind) {
       case "agent_thought_chunk": {
+        if (typeof update.messageId === "string" && update.messageId.trim()) {
+          this.#outcome.lastMessageId = update.messageId.trim();
+        }
         const content = asRecord(update.content);
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
           const clean = content.text.replace(/[\uFFF9-\uFFFB]/g, "");
@@ -1224,6 +1229,9 @@ export class AcpTurnNormalizer {
         break;
       }
       case "agent_message_chunk": {
+        if (typeof update.messageId === "string" && update.messageId.trim()) {
+          this.#outcome.lastMessageId = update.messageId.trim();
+        }
         const content = asRecord(update.content);
         if (content?.type === "text" && typeof content.text === "string" && content.text) {
           const stepWarning = extractAcpStepWarningMessage(content.text);
@@ -1406,6 +1414,18 @@ export class AcpTurnNormalizer {
           this.#lastContextUsed = used;
           this.#usageInferenceCount += 1;
         }
+        const meta = asRecord(update._meta);
+        const agyMeta = asRecord(meta?.antigravity);
+        const rawTurnUsage = asRecord(agyMeta?.turnUsage) ?? asRecord(meta?.turnUsage);
+        if (rawTurnUsage) {
+          const parsedTurnUsage = acpUsageToAgyUsage({
+            stopReason: "",
+            usage: rawTurnUsage as AcpPromptResponse["usage"],
+          });
+          if (parsedTurnUsage) {
+            this.#lastTurnUsage = parsedTurnUsage;
+          }
+        }
         break;
       }
       default:
@@ -1446,6 +1466,11 @@ export class AcpTurnNormalizer {
   /** Count of positive `usage_update` inference reports observed during this turn. */
   usageInferenceCount(): number {
     return this.#usageInferenceCount;
+  }
+
+  /** Latest per-turn token usage reported via `usage_update._meta.antigravity.turnUsage` (`agy >= 1.5.30`). */
+  lastTurnUsage(): AgyUsage | undefined {
+    return this.#lastTurnUsage;
   }
 }
 
@@ -1643,6 +1668,10 @@ export class AgyAcpClient {
     return Boolean(this.#initResult?.agentCapabilities?._meta?.antigravity?.autoReview);
   }
 
+  supportsTurnUsage(): boolean {
+    return Boolean(this.#initResult?.agentCapabilities?._meta?.antigravity?.turnUsage);
+  }
+
   #buildSessionMeta(options: {
     systemPromptAppend?: string;
     eagerMcpServers?: string[];
@@ -1803,6 +1832,7 @@ export class AgyAcpClient {
     options: {
       sessionId: string;
       cwd: string;
+      forkMessageId?: string;
       additionalDirectories?: string[];
       systemPromptAppend?: string;
       mcpServers?: AcpMcpHttpServer[];
@@ -1822,8 +1852,16 @@ export class AgyAcpClient {
     if (options.additionalDirectories?.length && this.supportsAdditionalDirectories()) {
       params.additionalDirectories = options.additionalDirectories;
     }
-    const meta = this.#buildSessionMeta(options);
-    if (meta) params._meta = meta;
+    const baseMeta = this.#buildSessionMeta(options);
+    const forkMessageId = options.forkMessageId?.trim();
+    if (baseMeta || forkMessageId) {
+      params._meta = {
+        ...(baseMeta ?? {}),
+        ...(forkMessageId
+          ? { jetbrains: { air: { fork: { messageId: forkMessageId } } } }
+          : {}),
+      };
+    }
     const raw = await this.request<Record<string, unknown>>("session/fork", params, {
       timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
       signal,

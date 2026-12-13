@@ -120,6 +120,7 @@ export interface AgyExecutorSnapshot {
     autoReview?: boolean;
     sessionFork?: boolean;
     logout?: boolean;
+    turnUsage?: boolean;
   };
 }
 
@@ -141,6 +142,7 @@ export interface AgyTurnExecutor {
   forkSession?(options: {
     conversationId: string;
     cwd: string;
+    forkMessageId?: string;
     signal?: AbortSignal;
   }): Promise<string | undefined>;
 }

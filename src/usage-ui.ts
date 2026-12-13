@@ -52,6 +52,28 @@ function padRight(text: string, width: number): string {
   return w < width ? truncated + " ".repeat(width - w) : truncated;
 }
 
+function wrapPlainText(text: string, maxWidth: number): string[] {
+  const width = Math.max(12, maxWidth);
+  const wrapped: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const words = rawLine.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) continue;
+    let current = "";
+    for (const word of words) {
+      if (!current) {
+        current = word;
+      } else if (visibleWidth(`${current} ${word}`) <= width) {
+        current = `${current} ${word}`;
+      } else {
+        wrapped.push(current);
+        current = word;
+      }
+    }
+    if (current) wrapped.push(current);
+  }
+  return wrapped;
+}
+
 export interface AgyUsagePickerViewOptions {
   freshMs?: number;
   now?: () => number;
@@ -168,21 +190,6 @@ export class AgyUsagePickerView implements Component {
 
   private renderStyledBucket(bucket: AgyUsageBucket, nowDate: Date): string {
     const label = `${usageWindowLabel(bucket)}:`.padEnd(18);
-    const tone = usageQuotaTone(bucket.remainingFraction);
-    const { filled, empty } = usageBarParts(bucket.remainingFraction);
-    const pct = remainingPercent(bucket.remainingFraction);
-    const pctText = `${pct}% left`;
-
-    const bar =
-      this.theme.fg("dim", "[") +
-      this.theme.fg(tone, filled) +
-      this.theme.fg("dim", empty) +
-      this.theme.fg("dim", "]");
-    const styledPct =
-      tone === "error"
-        ? this.theme.bold(this.theme.fg("error", pctText))
-        : this.theme.fg(tone, pctText);
-
     const reset = bucket.resetTime ? formatReset(bucket.resetTime, nowDate) : undefined;
     const remaining = bucket.resetTime ? formatRemaining(bucket.resetTime, nowDate) : undefined;
     let resetPart = "";
@@ -198,6 +205,34 @@ export class AgyUsagePickerView implements Component {
     } else if (reset) {
       resetPart = this.theme.fg("dim", ` · resets (${reset})`);
     }
+
+    if (bucket.remainingFraction === undefined) {
+      if (bucket.remainingAmount !== undefined) {
+        const count = Math.max(0, Math.round(bucket.remainingAmount));
+        const countText = `${count} remaining`;
+        const styledCount =
+          count <= 0
+            ? this.theme.bold(this.theme.fg("error", countText))
+            : this.theme.fg("accent", countText);
+        return `   ${this.theme.fg("muted", label)}${styledCount}${resetPart}`;
+      }
+      return `   ${this.theme.fg("muted", label)}${this.theme.fg("dim", "quota info unavailable")}${resetPart}`;
+    }
+
+    const tone = usageQuotaTone(bucket.remainingFraction);
+    const { filled, empty } = usageBarParts(bucket.remainingFraction);
+    const pct = remainingPercent(bucket.remainingFraction);
+    const pctText = `${pct}% left`;
+
+    const bar =
+      this.theme.fg("dim", "[") +
+      this.theme.fg(tone, filled) +
+      this.theme.fg("dim", empty) +
+      this.theme.fg("dim", "]");
+    const styledPct =
+      tone === "error"
+        ? this.theme.bold(this.theme.fg("error", pctText))
+        : this.theme.fg(tone, pctText);
 
     return `   ${this.theme.fg("muted", label)}${bar} ${styledPct}${resetPart}`;
   }
@@ -250,6 +285,11 @@ export class AgyUsagePickerView implements Component {
       if (groupIdx > 0) content.push("");
       content.push(` ${this.theme.bold(this.theme.fg("accent", group.name))}`);
       const buckets = sortUsageBuckets(group.buckets);
+      if (buckets.length === 0 && group.description) {
+        for (const descLine of wrapPlainText(group.description, innerW - 4)) {
+          content.push(`   ${this.theme.fg("muted", descLine)}`);
+        }
+      }
       buckets.forEach((bucket, bucketIdx) => {
         if (bucketIdx > 0) content.push("");
         content.push(this.renderStyledBucket(bucket, nowDate));

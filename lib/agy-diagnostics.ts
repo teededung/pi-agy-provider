@@ -8,13 +8,15 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes ACP multimodal audio/video/PDF, >64-step compaction/tool-map fix, single-process HTTP MCP + lazy tool opt-in, restored 5m stream timeout, clean logout/re-login, autoReview & session/fork, `agy usage`, and multi-edit `edit_file` through agy 1.5.27. */
-export const RECOMMENDED_AGY_VERSION = "1.5.27";
+/** Soft target: includes ACP turnUsage metadata, count-based and informational-only usage groups, ACP per-turn session/fork (messageId), `agy login --status`/`agy logout`, `NON_RETRYABLE_QUOTA_EXCEEDED`, multimodal, HTTP MCP, and permission/compaction fixes through agy 1.5.30. */
+export const RECOMMENDED_AGY_VERSION = "1.5.30";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";
 export const AGY_HTTP_MCP_MIN_VERSION = "1.5.26";
 export const AGY_ACP_MULTIMODAL_MIN_VERSION = "1.5.27";
+export const AGY_PER_TURN_FORK_MIN_VERSION = "1.5.28";
+export const AGY_LOGIN_SUBCOMMAND_MIN_VERSION = "1.5.28";
 export function isBelowRecommendedAgy(version: string | undefined): boolean {
   return Boolean(version && valid(version) && !gte(version, RECOMMENDED_AGY_VERSION));
 }
@@ -32,6 +34,12 @@ export function supportsAgyHttpMcp(version: string | undefined): boolean {
 }
 export function supportsAgyAcpMultimodal(version: string | undefined): boolean {
   return Boolean(version && valid(version) && gte(version, AGY_ACP_MULTIMODAL_MIN_VERSION));
+}
+export function supportsAgyPerTurnFork(version: string | undefined): boolean {
+  return Boolean(version && valid(version) && gte(version, AGY_PER_TURN_FORK_MIN_VERSION));
+}
+export function supportsAgyLoginSubcommand(version: string | undefined): boolean {
+  return Boolean(version && valid(version) && gte(version, AGY_LOGIN_SUBCOMMAND_MIN_VERSION));
 }
 export const AGY_VERSION_TIMEOUT_MS = 5_000;
 const DIAGNOSTIC_LIMIT = 8_192;
@@ -640,5 +648,130 @@ export async function isReadableFile(file: string): Promise<boolean> {
     return stat.isFile();
   } catch {
     return false;
+  }
+}
+
+export interface AgyLoginStatus {
+  signedIn: boolean;
+  email?: string;
+  method?: string;
+  raw: string;
+}
+
+const AGY_LOGIN_STATUS_SIGNED_IN_RE = /^Signed in as\s+([^\s(]+)(?:\s*\(([^)]+)\))?\.?$/i;
+
+/** Parse stdout/stderr and exit code of `agy login --status` (`agy >= 1.5.28`). */
+export function parseAgyLoginStatusOutput(
+  stdout: string,
+  stderr = "",
+  exitCode?: number,
+): AgyLoginStatus {
+  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").trim();
+  const firstLine = combined.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const match = AGY_LOGIN_STATUS_SIGNED_IN_RE.exec(firstLine);
+  if (match && exitCode !== 1) {
+    const email = match[1]?.trim();
+    const method = match[2]?.trim();
+    return {
+      signedIn: true,
+      ...(email ? { email } : {}),
+      ...(method ? { method } : {}),
+      raw: combined,
+    };
+  }
+  if (exitCode === 0 && firstLine && !/not signed in/i.test(firstLine)) {
+    return { signedIn: true, raw: combined };
+  }
+  return { signedIn: false, raw: combined || "Not signed in." };
+}
+
+/**
+ * Probe current Antigravity authentication state via `agy login --status`
+ * (`agy >= 1.5.28`). Returns `undefined` when the installed binary is older
+ * than 1.5.28 or fails to run.
+ */
+export async function checkAgyLoginStatus(options: {
+  binary?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+} = {}): Promise<AgyLoginStatus | undefined> {
+  let binary = options.binary;
+  if (!binary) {
+    const checked = await checkAgyBinary();
+    if (!checked.ok) return undefined;
+    if (!checked.development && !supportsAgyLoginSubcommand(checked.version)) {
+      return undefined;
+    }
+    binary = checked.binary;
+  }
+  return await new Promise<AgyLoginStatus | undefined>((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const settle = (value: AgyLoginStatus | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const child = spawn(binary, ["login", "--status"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    trackAgyChild(child);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout = boundedAppend(stdout, chunk, DIAGNOSTIC_LIMIT);
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = boundedAppend(stderr, chunk, DIAGNOSTIC_LIMIT);
+    });
+    child.on("error", () => {
+      untrackAgyChild(child);
+      settle(undefined);
+    });
+    child.on("close", (code) => {
+      untrackAgyChild(child);
+      if (code === 0 || code === 1) {
+        settle(parseAgyLoginStatusOutput(stdout, stderr, code));
+        return;
+      }
+      settle(undefined);
+    });
+    const onAbort = () => {
+      killAgyTree(child);
+      settle(undefined);
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      killAgyTree(child);
+      settle(undefined);
+    }, options.timeoutMs ?? 5_000);
+  });
+}
+
+/** Clear saved OAuth credentials via top-level `agy logout` (`agy >= 1.5.28`). */
+export async function runAgyLogoutCommand(options: {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+} = {}): Promise<{ ok: boolean; output: string }> {
+  const checked = await checkAgyBinary();
+  if (!checked.ok || (!checked.development && !supportsAgyLoginSubcommand(checked.version))) {
+    return { ok: false, output: "" };
+  }
+  try {
+    const res = await runAgyCommand(["logout"], {
+      timeoutMs: options.timeoutMs ?? 10_000,
+      signal: options.signal,
+    });
+    return { ok: true, output: res.stdout.trim() || res.stderr.trim() };
+  } catch (error) {
+    return {
+      ok: false,
+      output: error instanceof Error ? error.message : String(error),
+    };
   }
 }

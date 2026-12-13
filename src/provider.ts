@@ -1204,7 +1204,7 @@ export function mapThinkingToEffort(level: ThinkingLevel | undefined): AgyEffort
 }
 
 const AGY_QUOTA_EXHAUSTION_PATTERN =
-  /\b(?:Individual quota reached|Usage Limit Reached|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
+  /\b(?:Individual quota reached|Usage Limit Reached|NON_RETRYABLE_QUOTA_EXCEEDED|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
 
 const AGY_AUTH_ERROR_PATTERN =
   /\b(?:unauthenticated|authentication required|not logged in|invalid_grant|token expired|login required|unauthorized)\b|\b(?:http|status|code)\s*401\b/i;

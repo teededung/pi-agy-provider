@@ -130,6 +130,8 @@ export type AgyActivity =
 export interface AgyTurnOutcome {
   /** Conversation id for `--conversation` resume; set by init/result. */
   conversationId: string | undefined;
+  /** Latest step-keyed ACP messageId (`agy >= 1.5.28`) for per-turn `session/fork`. */
+  lastMessageId?: string;
   /** "UNKNOWN" until the result event lands; then "OK" or "ERROR". */
   status: "OK" | "ERROR" | "UNKNOWN";
   /** Early-termination reason (`print_timeout` | `interrupted` | `error`) when present. */

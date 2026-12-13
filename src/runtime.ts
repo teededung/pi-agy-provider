@@ -182,10 +182,12 @@ export interface RestoredAntigravityConversation {
   cwd: string;
   turns: number;
   usage: AgyUsage;
+  lastMessageId?: string;
 }
 
 export interface AntigravityStateSnapshot {
   conversationId: string | undefined;
+  lastMessageId?: string;
   model: string | undefined;
   cwd: string | undefined;
   turns: number;
@@ -281,6 +283,7 @@ export interface AntigravityRuntimeShape {
   readonly forkSession: (options: {
     readonly conversationId: string;
     readonly cwd?: string;
+    readonly forkMessageId?: string;
     readonly signal?: AbortSignal;
   }) => Effect.Effect<string | undefined, AntigravityRuntimeClosedError>;
   readonly close: Effect.Effect<void, AntigravityRuntimeClosedError>;
@@ -329,6 +332,7 @@ const makeRuntime = (
 ) =>
   Effect.gen(function* () {
     let conversationId: string | undefined;
+    let lastMessageId: string | undefined;
     /** Terminal usage counters from the last turn; agy reports them cumulatively on resume. */
     let conversationUsage: AgyUsage = {};
     /** The cwd the conversation was created in — agy pins conversations to their workspace. */
@@ -403,6 +407,7 @@ const makeRuntime = (
               }
               if (restoreFromPiContext) {
                 conversationId = undefined;
+                lastMessageId = undefined;
                 conversationUsage = {};
                 conversationCwd = undefined;
                 conversationAgent = undefined;
@@ -421,6 +426,7 @@ const makeRuntime = (
             Effect.promise(async () => {
               await recycle("recycle", "restore");
               conversationId = state.conversationId;
+              lastMessageId = state.lastMessageId;
               conversationUsage = { ...state.usage };
               conversationCwd = state.cwd;
               conversationAgent = undefined;
@@ -457,6 +463,7 @@ const makeRuntime = (
               // "not a valid artifact path".
               if (conversationId && conversationCwd !== cwd) {
                 conversationId = undefined;
+                lastMessageId = undefined;
                 conversationUsage = {};
                 conversationCwd = undefined;
                 conversationAgent = undefined;
@@ -868,10 +875,16 @@ const makeRuntime = (
                   }
                   turns += 1;
                   if (outcome.conversationId) {
+                    if (conversationId && conversationId !== outcome.conversationId) {
+                      lastMessageId = undefined;
+                    }
                     conversationId = outcome.conversationId;
                     conversationCwd = cwd;
                     conversationAgent = request.agent;
                     restoreHistoryOnNextConversation = false;
+                  }
+                  if (outcome.lastMessageId) {
+                    lastMessageId = outcome.lastMessageId;
                   }
                   if (outcome.usage) conversationUsage = { ...outcome.usage };
                   restoredConversationPending = false;
@@ -915,6 +928,7 @@ const makeRuntime = (
           Effect.promise(async () => {
             await recycle("recycle", "reset");
             conversationId = undefined;
+            lastMessageId = undefined;
             conversationUsage = {};
             conversationCwd = undefined;
             conversationAgent = undefined;
@@ -944,6 +958,7 @@ const makeRuntime = (
         ensureOpen.pipe(
           Effect.map(() => ({
             conversationId,
+            ...(lastMessageId ? { lastMessageId } : {}),
             model,
             cwd,
             turns,
@@ -1032,6 +1047,7 @@ const makeRuntime = (
                 return await executor.forkSession({
                   conversationId: options.conversationId,
                   cwd: options.cwd ?? cwd ?? process.cwd(),
+                  ...(options.forkMessageId ? { forkMessageId: options.forkMessageId } : {}),
                   signal: options.signal,
                 });
               } catch {
@@ -1047,6 +1063,7 @@ const makeRuntime = (
             Effect.promise(async () => {
               closed = true;
               conversationId = undefined;
+              lastMessageId = undefined;
               conversationUsage = {};
               conversationCwd = undefined;
               conversationAgent = undefined;
