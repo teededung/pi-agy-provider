@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { piConfigDir } from "./config.ts";
 import { PI_TOOLS_AGENT_DESCRIPTION } from "./prompt.ts";
 import { EAGER_PI_BRIDGE_TOOLS, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
+import { removeIdsFromSummaryProto } from "./storage-hygiene.ts";
 import { collectSwarmMemberConversationIds } from "./swarm.ts";
 
 export const AGY_METADATA_MAX_BYTES = 5 * 1024 * 1024;
@@ -591,6 +592,14 @@ export async function deleteDisposableAgyConversation(
   await Promise.all(
     removals.map((target) => fs.rm(target, { recursive: true, force: true }).catch(() => {})),
   );
+
+  // Also strip deleted conversation IDs from jetbox_summaries_proto.pb so
+  // deleted disposable sessions never bloat agy's periodic summary flushes.
+  try {
+    removeIdsFromSummaryProto(path.join(baseDir, "jetbox_summaries_proto.pb"), idsToDelete);
+  } catch {
+    // Best-effort
+  }
 
   const metadataPath = agyConversationMetadataPath(homeDirectory);
   if (existsSync(metadataPath)) {

@@ -37,6 +37,7 @@ import {
   type AcpSessionState,
 } from "./agy-acp-client.ts";
 import { mergeAgyModels, type AgyModelInfo } from "./models.ts";
+import { optimizeAgyConversationPageSize } from "./storage-hygiene.ts";
 import {
   killAgyTree,
   trackAgyChild,
@@ -448,7 +449,16 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     if (reason === "recycle" && this.#child) {
       this.#recordRecycle(effectiveCause);
     }
+    const closedCid = this.#lastConversationId;
     await this.#killProcess(reason === "shutdown" ? "dead" : "idle");
+    if (closedCid) {
+      const opt = optimizeAgyConversationPageSize(closedCid, {
+        conversationsDir: this.#conversationsDir,
+      });
+      if (opt.status === "optimized") {
+        this.#log(`optimize-page-size:${opt.beforePageSize}->${opt.afterPageSize}`);
+      }
+    }
   }
 
   async #releaseSessionHandles(cause: AgyRecycleCause | undefined): Promise<void> {
@@ -563,6 +573,17 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     }
     this.#currentProcessTurns += 1;
     this.#state = "running";
+
+    // Downgrade closed 32 KB conversation SQLite DB to 4 KB BEFORE both
+    // AgyThoughtTracker and agy acp open it (cuts WAL write amplification ~8x).
+    if (request.conversationId && !this.#openSessions.has(request.conversationId)) {
+      const opt = optimizeAgyConversationPageSize(request.conversationId, {
+        conversationsDir: this.#conversationsDir,
+      });
+      if (opt.status === "optimized") {
+        this.#log(`optimize-page-size:${opt.beforePageSize}->${opt.afterPageSize}`);
+      }
+    }
 
     const outcome = newTurnOutcome();
     outcome.conversationId = request.conversationId;

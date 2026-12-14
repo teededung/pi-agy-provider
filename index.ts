@@ -180,6 +180,12 @@ import {
   sweepStalePiToolsConversations,
   syncAgyConversationTitle,
 } from "./lib/conversation-metadata.ts";
+import {
+  formatAgyStorageHealthLines,
+  formatAgyStorageOptimizeReport,
+  inspectAgyStorageHealth,
+  optimizeAgyStorage,
+} from "./lib/storage-hygiene.ts";
 import { AgyReplayStore, type RecordedAgyTool } from "./lib/replay.ts";
 import {
   agyGroupLeadingDescendants,
@@ -4403,16 +4409,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } else {
         lines.push("conversation: none", "metadata: not applicable");
       }
+      lines.push(...formatAgyStorageHealthLines(inspectAgyStorageHealth()));
       ctx.ui.notify(lines.join("\n"), binary.ok ? "info" : "error");
     },
   });
 
   pi.registerCommand("agy-conversations", {
     description:
-      "Manage saved agy conversations (`list`, `compact [--dry-run|--yes|--undo|--delete-backups]`, `clean [--dry-run|--older-than 30d|--yes]`)",
+      "Manage saved agy conversations (`list`, `optimize [--dry-run|--yes]`, `compact`, `clean`)",
     getArgumentCompletions: (prefix) =>
       [
         "list",
+        "optimize --dry-run",
+        "optimize --yes",
         "compact --dry-run",
         "compact --yes",
         "compact --undo",
@@ -4425,9 +4434,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       const tokens = args.trim() ? args.trim().split(/\s+/) : ["list"];
       const sub = tokens[0]!.toLowerCase();
-      if (sub !== "list" && sub !== "compact" && sub !== "clean") {
+      if (sub !== "list" && sub !== "compact" && sub !== "clean" && sub !== "optimize") {
         ctx.ui.notify(
-          'agy-conversations: usage "/agy-conversations [list | compact [--dry-run|--yes|--undo|--delete-backups] | clean [--dry-run|--older-than 30d|--min-size 50MB|--yes]]".',
+          'agy-conversations: usage "/agy-conversations [list | optimize [--dry-run|--yes] | compact [--dry-run|--yes|--undo|--delete-backups] | clean [--dry-run|--older-than 30d|--min-size 50MB|--yes]]".',
           "error",
         );
         return;
@@ -4435,6 +4444,21 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       const rest = tokens.slice(1);
       const hasFlag = (names: readonly string[]) =>
         rest.some((tok) => names.some((n) => tok === n || tok.startsWith(`${n}=`)));
+
+      if (sub === "optimize") {
+        const apply = hasFlag(["--yes", "-y"]) && !hasFlag(["--dry-run"]);
+        const activeCid = await captureActiveConversationId();
+        const protectIds = activeCid ? new Set([activeCid]) : undefined;
+        const result = optimizeAgyStorage(undefined, {
+          dryRun: !apply,
+          protectIds,
+        });
+        const hint = !apply
+          ? "\n(Ran with --dry-run for safety; pass --yes to apply changes.)"
+          : "";
+        ctx.ui.notify(formatAgyStorageOptimizeReport(result) + hint, "info");
+        return;
+      }
 
       // Prevent interactive TTY confirmation hangs in headless subprocesses:
       // default mutating subcommands (`compact`, `clean`) to `--dry-run` unless
