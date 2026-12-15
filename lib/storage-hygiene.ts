@@ -15,6 +15,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { supportsAgyIncrementalTaskLog } from "./agy-diagnostics.ts";
 
 const SQLITE_MAGIC = "SQLite format 3\0";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -600,7 +601,10 @@ export function formatStorageBytes(bytes: number): string {
   return `${bytes}B`;
 }
 
-export function formatAgyStorageHealthLines(health: AgyStorageHealth): string[] {
+export function formatAgyStorageHealthLines(
+  health: AgyStorageHealth,
+  options: { agyVersion?: string } = {},
+): string[] {
   const lines: string[] = [];
   const conv = health.conversations;
   const sum = health.summariesDb;
@@ -631,8 +635,11 @@ export function formatAgyStorageHealthLines(health: AgyStorageHealth): string[] 
   }
   if (health.largeTaskLogsCount > 0 && health.largestTaskLog) {
     const rel = path.relative(health.baseDir, health.largestTaskLog.path);
+    const hasIncrementalLogFix = supportsAgyIncrementalTaskLog(options.agyVersion);
     lines.push(
-      `storage: WARN ${health.largeTaskLogsCount} task log(s) >= ${formatStorageBytes(health.largeTaskLogThresholdBytes)} (largest ${formatStorageBytes(health.largestTaskLog.bytes)}: ${rel}) - agy LogProgress O(N^2) rewrite risk.`,
+      hasIncrementalLogFix
+        ? `storage: WARN ${health.largeTaskLogsCount} task log(s) >= ${formatStorageBytes(health.largeTaskLogThresholdBytes)} (largest ${formatStorageBytes(health.largestTaskLog.bytes)}: ${rel}); consider pruning old brain logs.`
+        : `storage: WARN ${health.largeTaskLogsCount} task log(s) >= ${formatStorageBytes(health.largeTaskLogThresholdBytes)} (largest ${formatStorageBytes(health.largestTaskLog.bytes)}: ${rel}) - agy LogProgress O(N^2) rewrite risk (update to agy >= 1.5.31).`,
     );
   }
   return lines;

@@ -139,7 +139,7 @@ function createHttpMcpFakeAcpSpawn() {
 }
 
 test("agy 1.5.26: diagnostics version gates and RECOMMENDED_AGY_VERSION", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.30");
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.31");
   assert.equal(supportsAgySystemProxy("1.5.24"), false);
   assert.equal(supportsAgySystemProxy("1.5.25"), true);
   assert.equal(supportsAgySystemProxy("1.5.26"), true);

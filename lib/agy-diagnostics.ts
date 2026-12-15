@@ -8,8 +8,8 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes ACP turnUsage metadata, count-based and informational-only usage groups, ACP per-turn session/fork (messageId), `agy login --status`/`agy logout`, `NON_RETRYABLE_QUOTA_EXCEEDED`, multimodal, HTTP MCP, and permission/compaction fixes through agy 1.5.30. */
-export const RECOMMENDED_AGY_VERSION = "1.5.30";
+/** Soft target: includes incremental task logs (fixing LogProgress O(N^2) disk rewrites), reduced SQLite step/index writes, ACP auth-rebind/close hang fixes, ACP turnUsage metadata, per-turn session/fork, `agy login --status`/`agy logout`, multimodal, and HTTP MCP through agy 1.5.31. */
+export const RECOMMENDED_AGY_VERSION = "1.5.31";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";
@@ -17,6 +17,7 @@ export const AGY_HTTP_MCP_MIN_VERSION = "1.5.26";
 export const AGY_ACP_MULTIMODAL_MIN_VERSION = "1.5.27";
 export const AGY_PER_TURN_FORK_MIN_VERSION = "1.5.28";
 export const AGY_LOGIN_SUBCOMMAND_MIN_VERSION = "1.5.28";
+export const AGY_INCREMENTAL_TASK_LOG_MIN_VERSION = "1.5.31";
 export function isBelowRecommendedAgy(version: string | undefined): boolean {
   return Boolean(version && valid(version) && !gte(version, RECOMMENDED_AGY_VERSION));
 }
@@ -40,6 +41,9 @@ export function supportsAgyPerTurnFork(version: string | undefined): boolean {
 }
 export function supportsAgyLoginSubcommand(version: string | undefined): boolean {
   return Boolean(version && valid(version) && gte(version, AGY_LOGIN_SUBCOMMAND_MIN_VERSION));
+}
+export function supportsAgyIncrementalTaskLog(version: string | undefined): boolean {
+  return Boolean(version && valid(version) && gte(version, AGY_INCREMENTAL_TASK_LOG_MIN_VERSION));
 }
 export const AGY_VERSION_TIMEOUT_MS = 5_000;
 const DIAGNOSTIC_LIMIT = 8_192;

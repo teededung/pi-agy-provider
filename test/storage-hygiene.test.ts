@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { AgyAcpDriverSession } from "../lib/agy-acp-driver.ts";
+import { RECOMMENDED_AGY_VERSION } from "../lib/agy-diagnostics.ts";
 import { deleteDisposableAgyConversation } from "../lib/conversation-metadata.ts";
 import {
   formatAgyStorageHealthLines,
@@ -287,10 +288,15 @@ test("storage-hygiene: inspectAgyStorageHealth and optimizeAgyStorage report and
   assert.equal(health.largeTaskLogsCount, 1);
   assert.ok(health.largestTaskLog?.path.endsWith("task-99.log"));
 
-  const doctorLines = formatAgyStorageHealthLines(health).join("\n");
-  assert.match(doctorLines, /2x32KB/);
-  assert.match(doctorLines, /1 orphan/);
-  assert.match(doctorLines, /LogProgress/);
+  const doctorLinesLegacy = formatAgyStorageHealthLines(health, { agyVersion: "1.5.30" }).join("\n");
+  assert.match(doctorLinesLegacy, /2x32KB/);
+  assert.match(doctorLinesLegacy, /1 orphan/);
+  assert.match(doctorLinesLegacy, /LogProgress O\(N\^2\) rewrite risk/);
+
+  const doctorLinesFixed = formatAgyStorageHealthLines(health, { agyVersion: "1.5.31" }).join("\n");
+  assert.match(doctorLinesFixed, /task log\(s\) >=/);
+  assert.doesNotMatch(doctorLinesFixed, /LogProgress O\(N\^2\)/);
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.31");
 
   // Dry-run makes zero modifications.
   const dry = optimizeAgyStorage(baseDir, { dryRun: true, protectIds: new Set([liveProtected]) });

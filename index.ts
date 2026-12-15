@@ -4256,7 +4256,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         );
         if (isBelowRecommendedAgy(binary.version)) {
           lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (ACP turnUsage, per-turn fork, agy login --status/logout, usage/quota fixes, multimodal, HTTP MCP); run \`agy update\`.`,
+            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (incremental task logs, reduced SQLite writes, ACP turnUsage/per-turn fork, login --status/logout, multimodal, HTTP MCP); run \`agy update\`.`,
           );
         }
         const loginStatus = await checkAgyLoginStatus({ binary: binary.binary });
@@ -4409,7 +4409,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } else {
         lines.push("conversation: none", "metadata: not applicable");
       }
-      lines.push(...formatAgyStorageHealthLines(inspectAgyStorageHealth()));
+      lines.push(
+        ...formatAgyStorageHealthLines(inspectAgyStorageHealth(), {
+          agyVersion: binary.ok ? binary.version : undefined,
+        }),
+      );
       ctx.ui.notify(lines.join("\n"), binary.ok ? "info" : "error");
     },
   });
