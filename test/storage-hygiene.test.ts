@@ -296,7 +296,7 @@ test("storage-hygiene: inspectAgyStorageHealth and optimizeAgyStorage report and
   const doctorLinesFixed = formatAgyStorageHealthLines(health, { agyVersion: "1.5.31" }).join("\n");
   assert.match(doctorLinesFixed, /task log\(s\) >=/);
   assert.doesNotMatch(doctorLinesFixed, /LogProgress O\(N\^2\)/);
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.31");
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.0");
 
   // Dry-run makes zero modifications.
   const dry = optimizeAgyStorage(baseDir, { dryRun: true, protectIds: new Set([liveProtected]) });

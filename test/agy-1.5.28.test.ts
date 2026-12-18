@@ -92,7 +92,7 @@ rl.on("line", (line) => {
 }
 
 test("agy 1.5.28: version gates and RECOMMENDED_AGY_VERSION", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.5.31");
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.0");
   assert.equal(supportsAgyPerTurnFork("1.5.27"), false);
   assert.equal(supportsAgyPerTurnFork("1.5.28"), true);
   assert.equal(supportsAgyPerTurnFork("1.6.0"), true);

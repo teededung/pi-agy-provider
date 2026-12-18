@@ -26,23 +26,58 @@ import { WRAPPER_TOOL_NAME } from "./prompt.ts";
 import type { AgyToolMode } from "./tool-mode.ts";
 
 const EAGER_BRIDGE_TOOL_SET = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
+/** Strictly read-only Pi tools safe for `agy 1.6.0` Auto mode `readOnlyHint` auto-approval. */
+const READ_ONLY_BRIDGE_TOOL_SET = new Set<string>([
+  "pi__read",
+  "pi__grep",
+  "pi__find",
+  "pi__ls",
+  "pi__activate_skill",
+]);
+
+export interface BridgeToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+}
 
 interface BridgeToolListEntry {
   name: string;
   description: string;
   inputSchema: unknown;
+  annotations?: BridgeToolAnnotations;
   _meta?: { "antigravity/alwaysLoad": true };
+}
+
+function normalizeBridgeAnnotations(
+  prefixedName: string,
+  explicit?: BridgeToolAnnotations,
+): BridgeToolAnnotations | undefined {
+  if (explicit && (explicit.readOnlyHint !== undefined || explicit.destructiveHint !== undefined)) {
+    return {
+      ...(explicit.readOnlyHint !== undefined ? { readOnlyHint: explicit.readOnlyHint } : {}),
+      ...(explicit.destructiveHint !== undefined
+        ? { destructiveHint: explicit.destructiveHint }
+        : {}),
+    };
+  }
+  if (READ_ONLY_BRIDGE_TOOL_SET.has(prefixedName)) {
+    return { readOnlyHint: true, destructiveHint: false };
+  }
+  return undefined;
 }
 
 function buildBridgeToolEntry(
   prefixedName: string,
   description: string,
   inputSchema: unknown,
+  explicitAnnotations?: BridgeToolAnnotations,
 ): BridgeToolListEntry {
+  const annotations = normalizeBridgeAnnotations(prefixedName, explicitAnnotations);
   return {
     name: prefixedName,
     description,
     inputSchema,
+    ...(annotations ? { annotations } : {}),
     ...(EAGER_BRIDGE_TOOL_SET.has(prefixedName)
       ? { _meta: { "antigravity/alwaysLoad": true as const } }
       : {}),
@@ -61,6 +96,8 @@ export interface BridgeToolDef {
   description: string;
   /** JSON schema (typebox) for the tool parameters. */
   parameters: unknown;
+  /** Optional MCP tool annotations forwarded to `tools/list`. */
+  annotations?: BridgeToolAnnotations;
 }
 
 /** Shape of pi's ToolInfo the bridge selection needs. */
@@ -68,6 +105,7 @@ export interface PiToolInfo {
   name: string;
   description?: string;
   parameters?: unknown;
+  annotations?: BridgeToolAnnotations;
   sourceInfo?: { source?: string; path?: string };
   exposure?: string;
 }
@@ -98,6 +136,7 @@ export function selectBridgedTools(
       name: tool.name,
       description: tool.description ?? "",
       parameters: tool.parameters,
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
     });
   }
   return bridged;
@@ -124,6 +163,7 @@ type PendingCall = BridgeCall & {
 interface DynamicTool {
   description: string;
   parameters: unknown;
+  annotations?: BridgeToolAnnotations;
   handler: (args: JsonObject) => Promise<BridgeCallResult>;
 }
 
@@ -232,6 +272,7 @@ export class AgyPiBridge {
       name: string;
       description: string;
       parameters: unknown;
+      annotations?: BridgeToolAnnotations;
       handler: (args: JsonObject) => Promise<BridgeCallResult>;
     }>,
   ): void {
@@ -239,8 +280,8 @@ export class AgyPiBridge {
     this.#updateCatalogRevision();
   }
 
-  #updateCatalogRevision(): boolean {
-    const catalog = [
+  #buildToolCatalog(): BridgeToolListEntry[] {
+    return [
       ...this.#tools
         .filter((tool) => !this.#dynamic.has(tool.name))
         .map((tool) =>
@@ -248,6 +289,7 @@ export class AgyPiBridge {
             `${BRIDGE_TOOL_PREFIX}${tool.name}`,
             tool.description || `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
             tool.parameters,
+            tool.annotations,
           ),
         ),
       ...[...this.#dynamic].map(([name, definition]) =>
@@ -255,9 +297,14 @@ export class AgyPiBridge {
           `${BRIDGE_TOOL_PREFIX}${name}`,
           definition.description,
           definition.parameters,
+          definition.annotations,
         ),
       ),
     ].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  #updateCatalogRevision(): boolean {
+    const catalog = this.#buildToolCatalog();
     const digest = createHash("sha256").update(canonicalJson(catalog)).digest("hex");
     if (digest === this.#catalogDigest) return false;
     this.#catalogDigest = digest;
@@ -486,25 +533,7 @@ export class AgyPiBridge {
         return {
           ...base,
           result: {
-            tools: [
-              ...this.#tools
-                .filter((tool) => !this.#dynamic.has(tool.name))
-                .map((tool) =>
-                  buildBridgeToolEntry(
-                    `${BRIDGE_TOOL_PREFIX}${tool.name}`,
-                    tool.description ||
-                      `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
-                    tool.parameters,
-                  ),
-                ),
-              ...[...this.#dynamic].map(([name, definition]) =>
-                buildBridgeToolEntry(
-                  `${BRIDGE_TOOL_PREFIX}${name}`,
-                  definition.description,
-                  definition.parameters,
-                ),
-              ),
-            ],
+            tools: this.#buildToolCatalog(),
           },
         };
       }

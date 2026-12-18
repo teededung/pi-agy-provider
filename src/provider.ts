@@ -295,6 +295,14 @@ interface ExtractedUserImage {
   image: AgyPromptImage;
 }
 
+/** Normalize non-standard image MIME aliases (matches `agy >= 1.5.32` `image/jpg` -> `image/jpeg`). */
+export function normalizeImageMimeType(mimeType: string | undefined): string | undefined {
+  const trimmed = mimeType?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.toLowerCase() === "image/jpg") return "image/jpeg";
+  return trimmed;
+}
+
 function extractUserImagePart(part: ImagePart): ExtractedUserImage | undefined {
   const rawData =
     typeof part.data === "string"
@@ -324,7 +332,7 @@ function extractUserImagePart(part: ImagePart): ExtractedUserImage | undefined {
     const bytes = Buffer.from(base64, "base64");
     if (bytes.length === 0) return undefined;
     const ext = inferImageExtension(mimeType, bytes);
-    const normalizedMime = mimeType?.trim() || inferMimeTypeFromExtension(ext);
+    const normalizedMime = normalizeImageMimeType(mimeType) || inferMimeTypeFromExtension(ext);
     return {
       bytes,
       ext,
@@ -1204,7 +1212,7 @@ export function mapThinkingToEffort(level: ThinkingLevel | undefined): AgyEffort
 }
 
 const AGY_QUOTA_EXHAUSTION_PATTERN =
-  /\b(?:Individual quota reached|Usage Limit Reached|NON_RETRYABLE_QUOTA_EXCEEDED|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
+  /\b(?:Individual quota reached|third-party quota reached|Usage Limit Reached|NON_RETRYABLE_QUOTA_EXCEEDED|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
 
 const AGY_AUTH_ERROR_PATTERN =
   /\b(?:unauthenticated|authentication required|not logged in|invalid_grant|token expired|login required|unauthorized)\b|\b(?:http|status|code)\s*401\b/i;
