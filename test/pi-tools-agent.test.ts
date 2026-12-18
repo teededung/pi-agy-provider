@@ -3835,6 +3835,47 @@ test("parseAgyModels collapses gemini-4-hydrogen-xhigh into one model with 4 thi
   const neonCompletions = getAgyConsultCompletions("neon");
   assert.ok(neonCompletions?.some((item) => item.label === "neon4"));
   assert.equal(resolveAgyEffectiveContextLimit("gemini-4-neon-xhigh"), AGY_GEMINI4_CONTEXT_LIMIT);
+
+  // Gemini Helium (agy 1.6.0): `gemini-helium` (no `-4-`), 4 thinking levels, `/m helium` alias/autocomplete, and 512k effective context limit
+  const heliumParsed = parseAgyModels(
+    [
+      "gemini-helium-high\tGemini Helium (High)",
+      "gemini-helium-xhigh\tGemini Helium (XHigh)",
+      "gemini-helium-medium\tGemini Helium (Medium)",
+      "gemini-helium-low\tGemini Helium (Low)",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    heliumParsed.map((m) => m.id),
+    ["gemini-helium"],
+  );
+  const helium = heliumParsed[0]!;
+  assert.equal(helium.name, "Gemini Helium");
+  assert.deepEqual(helium.supportedEfforts, ["high", "xhigh", "medium", "low"]);
+  assert.deepEqual(getSupportedThinkingLevels(toAiModel(helium)), [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+  ]);
+  const heliumConsult = resolveAgyConsultSpec("helium4 inspect", heliumParsed);
+  assert.equal(heliumConsult.ok, true);
+  if (heliumConsult.ok) {
+    assert.equal(heliumConsult.model.id, "gemini-helium");
+    assert.equal(heliumConsult.effort, "xhigh");
+    assert.equal(heliumConsult.prompt, "inspect");
+  }
+  const heliumFallbackConsult = resolveAgyConsultSpec("helium2 check this");
+  assert.equal(heliumFallbackConsult.ok, true);
+  if (heliumFallbackConsult.ok) {
+    assert.equal(heliumFallbackConsult.model.id, "gemini-helium");
+    assert.equal(heliumFallbackConsult.effort, "medium");
+  }
+  const heliumCompletions = getAgyConsultCompletions("helium", heliumParsed);
+  assert.ok(heliumCompletions?.some((item) => item.label === "helium"));
+  assert.ok(heliumCompletions?.some((item) => item.label === "helium4"));
+  assert.equal(resolveAgyEffectiveContextLimit("gemini-helium"), AGY_GEMINI4_CONTEXT_LIMIT);
+  assert.equal(resolveAgyEffectiveContextLimit("gemini-helium-xhigh"), AGY_GEMINI4_CONTEXT_LIMIT);
 });
 
 test("neutralizeAgyInterceptedSlashCommands, cacheRetention=none isolation, and Gemini 4 pricing", async () => {
@@ -3853,6 +3894,18 @@ test("neutralizeAgyInterceptedSlashCommands, cacheRetention=none isolation, and 
     cacheWrite: 0,
   });
   assert.deepEqual(pricingForModel("gemini-4-hydrogen-xhigh"), {
+    input: 1.5,
+    output: 7.5,
+    cacheRead: 0.075,
+    cacheWrite: 0,
+  });
+  assert.deepEqual(pricingForModel("gemini-helium"), {
+    input: 1.5,
+    output: 7.5,
+    cacheRead: 0.075,
+    cacheWrite: 0,
+  });
+  assert.deepEqual(pricingForModel("gemini-helium-xhigh"), {
     input: 1.5,
     output: 7.5,
     cacheRead: 0.075,

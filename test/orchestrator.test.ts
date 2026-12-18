@@ -43,7 +43,7 @@ test("Orchestrator catalog, aliases, toProviderModel reasoning guard, and role r
   assert.ok(ids.includes("gemini-pro-orchestrator"));
   assert.ok(ids.includes("gemini-pro-orchestrator-argon"));
 
-  // Official agy 1.5.18 orchestrator-model-roles families (4 planners, 2 executors).
+  // Official orchestrator-model-roles families (4 planners, 3 executors including Gemini Helium).
   assert.deepEqual([...ORCHESTRATOR_PLANNER_BASES], [
     "gemini-4-neon",
     "gemini-4-carbon",
@@ -51,6 +51,7 @@ test("Orchestrator catalog, aliases, toProviderModel reasoning guard, and role r
     "claude-opus-5-5",
   ]);
   assert.deepEqual([...ORCHESTRATOR_EXECUTOR_BASES], [
+    "gemini-helium",
     "gemini-4-hydrogen",
     "claude-sonnet-5-5",
   ]);
@@ -92,6 +93,7 @@ test("Orchestrator catalog, aliases, toProviderModel reasoning guard, and role r
   assert.equal(resolveOrchestratorRoleModel("planner", "neon4"), "gemini-4-neon-xhigh");
   assert.equal(resolveOrchestratorRoleModel("planner", "opus3"), "claude-opus-5-5-high");
   assert.equal(resolveOrchestratorRoleModel("planner", "gemini-4-carbon-high"), "gemini-4-carbon-high");
+  assert.equal(resolveOrchestratorRoleModel("executor", "helium4"), "gemini-helium-xhigh");
   assert.equal(resolveOrchestratorRoleModel("executor", "hydrogen2"), "gemini-4-hydrogen-medium");
   assert.equal(resolveOrchestratorRoleModel("executor", "sonnet3"), "claude-sonnet-5-5-high");
   // Reject models outside the role's eligible family (unless full model ID explicitly matches an eligible base).
@@ -106,6 +108,13 @@ test("Orchestrator catalog, aliases, toProviderModel reasoning guard, and role r
   );
   assert.equal(normalizeAgyOrchestratorConfig({ planner: "  ", executor: "" }), undefined);
 
+  assert.equal(
+    formatAgyOrchestratorBadge({
+      planner: "gemini-4-neon-xhigh",
+      executor: "gemini-helium-high",
+    }),
+    "neon-xhigh → helium-high",
+  );
   assert.equal(
     formatAgyOrchestratorBadge({
       planner: "gemini-4-neon-xhigh",

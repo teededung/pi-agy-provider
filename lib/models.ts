@@ -33,6 +33,7 @@ export const ORCHESTRATOR_PLANNER_BASES = [
 ] as const;
 
 export const ORCHESTRATOR_EXECUTOR_BASES = [
+  "gemini-helium",
   "gemini-4-hydrogen",
   "claude-sonnet-5-5",
 ] as const;
@@ -89,7 +90,7 @@ export function resolveOrchestratorRoleModel(
     modelToken = trimmed.replace(EFFORT_SUFFIX, "");
   } else {
     const aliasMatch = trimmed.match(
-      /^(opus|sonnet|neon|argon|carbon|hydrogen|flash)(?:[-:]?(1|2|3|4|low|mid|medium|high|xhigh|extra|max))?$/i,
+      /^(opus|sonnet|neon|helium|argon|carbon|hydrogen|flash)(?:[-:]?(1|2|3|4|low|mid|medium|high|xhigh|extra|max))?$/i,
     );
     if (aliasMatch) {
       modelToken = aliasMatch[1]!;
@@ -122,6 +123,7 @@ export function resolveOrchestratorRoleModel(
 
 const SHORT_MODEL_PREFIXES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^gemini-4-neon$/i, "neon"],
+  [/^gemini-helium$/i, "helium"],
   [/^gemini-4-carbon$/i, "carbon"],
   [/^gemini-4-argon$/i, "argon"],
   [/^gemini-4-hydrogen$/i, "hydrogen"],
@@ -322,6 +324,12 @@ export const ALL_FALLBACK_MODELS: AgyModelInfo[] = [
     defaultEffort: "medium",
   },
   {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    supportedEfforts: ["high", "xhigh", "medium", "low"],
+    defaultEffort: "high",
+  },
+  {
     id: "gemini-4-hydrogen",
     name: "Gemini 4 Hydrogen",
     supportedEfforts: ["high", "xhigh", "medium", "low"],
@@ -394,7 +402,7 @@ const ZERO_PRICING: ModelPricing = {
  */
 export function pricingForModel(modelId: string): ModelPricing {
   const baseId = modelId.replace(EFFORT_SUFFIX, "");
-  if (/^gemini-4-hydrogen$/i.test(baseId)) {
+  if (/^gemini-(?:4-hydrogen|helium)$/i.test(baseId)) {
     return { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
   }
   if (/^gemini-4-(?:argon|carbon|neon)$|^gemini-pro-orchestrator(?:$|[-@])/i.test(baseId)) {
@@ -483,6 +491,7 @@ export const CONSULT_MODEL_ALIASES: Readonly<Record<string, string>> = {
   opus: "claude-opus-5-5",
   sonnet: "claude-sonnet-5-5",
   neon: "gemini-4-neon",
+  helium: "gemini-helium",
   argon: "gemini-4-argon",
   carbon: "gemini-4-carbon",
   hydrogen: "gemini-4-hydrogen",
@@ -557,7 +566,7 @@ export type ResolvedAgyConsultSpec =
     };
 
 export const CONSULT_USAGE_MESSAGE =
-  'Usage: /m <opus|sonnet|neon|argon|carbon|hydrogen|orch|flash>[1|2|3|4] [prompt] (thinking: 1=low, 2=mid, 3=high, 4=xhigh, omit=session current)';
+  'Usage: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] [prompt] (thinking: 1=low, 2=mid, 3=high, 4=xhigh, omit=session current)';
 
 /**
  * Parse `/m <spec> [prompt]` arguments.
@@ -588,7 +597,7 @@ export function resolveAgyConsultSpec(
   let explicitEffort: AgyEffort | undefined;
 
   const aliasMatch = rawSpec.match(
-    /^(opus|sonnet|neon|argon|carbon|hydrogen|orch|orchestrator|flash)(?:[-:]?(1|2|3|4|low|mid|medium|high|xhigh|extra|max))?$/i,
+    /^(opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|orchestrator|flash)(?:[-:]?(1|2|3|4|low|mid|medium|high|xhigh|extra|max))?$/i,
   );
   if (aliasMatch) {
     modelToken = aliasMatch[1]!;
@@ -607,7 +616,7 @@ export function resolveAgyConsultSpec(
   if (!model) {
     return {
       ok: false,
-      error: `Unknown model "${rawSpec}". Supported aliases: opus, sonnet, neon, argon, carbon, hydrogen, orch, flash (with optional 1=low, 2=mid, 3=high, 4=xhigh).`,
+      error: `Unknown model "${rawSpec}". Supported aliases: opus, sonnet, neon, helium, argon, carbon, hydrogen, orch, flash (with optional 1=low, 2=mid, 3=high, 4=xhigh).`,
     };
   }
 
@@ -643,7 +652,7 @@ export function getAgyConsultCompletions(
   if (argumentPrefix.includes(" ")) return null;
   const prefix = argumentPrefix.trim().toLowerCase();
   const activeId = currentModelId?.trim().toLowerCase();
-  const aliases = ["neon", "hydrogen", "carbon", "argon", "orch", "opus", "sonnet", "flash"] as const;
+  const aliases = ["neon", "helium", "hydrogen", "carbon", "argon", "orch", "opus", "sonnet", "flash"] as const;
   const items: Array<{ value: string; label: string; description: string }> = [];
 
   for (const alias of aliases) {

@@ -5,7 +5,7 @@
 // auto-deny tools that would need a permission prompt otherwise).
 //
 // Commands:
-//   /m              one-shot model consult: /m <opus|sonnet|argon|flash>[1|2|3] <prompt>
+//   /m              one-shot model consult: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] <prompt>
 //   /boost          toggle Boost multi-agent mode or run a task with orchestration
 //   /teamwork       toggle Teamwork two-phase multi-agent mode or start a project
 //   /grill-me       stress-test a plan or design via frontier-round interviews
@@ -3521,7 +3521,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             ? "agy settings (~/.gemini/antigravity-cli/settings.json)"
             : "preset defaults";
       ctx.ui.notify(
-        `antigravity orchestrator (${sourceNote}):\n- planner: ${planner}\n- executor: ${executor}\nUse /agy-orchestrator to configure interactively, or /agy-orchestrator <planner> <executor> (e.g. neon4 hydrogen2, opus3 sonnet3).`,
+        `antigravity orchestrator (${sourceNote}):\n- planner: ${planner}\n- executor: ${executor}\nUse /agy-orchestrator to configure interactively, or /agy-orchestrator <planner> <executor> (e.g. neon4 helium3, opus3 sonnet3).`,
         "info",
       );
     };
@@ -3633,7 +3633,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       }
       if (!/^(?:default|none|-)$/i.test(executorSpec) && !executor) {
         ctx.ui.notify(
-          `agy-orchestrator: invalid executor "${executorSpec}". Eligible executors: hydrogen, sonnet (e.g. hydrogen2, sonnet3).`,
+          `agy-orchestrator: invalid executor "${executorSpec}". Eligible executors: helium, hydrogen, sonnet (e.g. helium3, hydrogen2, sonnet3).`,
           "error",
         );
         return;
@@ -3659,11 +3659,16 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         "planner carbon3",
         "planner argon3",
         "planner opus3",
+        "executor helium4",
+        "executor helium3",
+        "executor helium2",
         "executor hydrogen4",
         "executor hydrogen3",
         "executor hydrogen2",
         "executor sonnet3",
+        "neon4 helium3",
         "neon4 hydrogen3",
+        "opus3 helium3",
         "opus3 hydrogen3",
         "opus3 sonnet3",
       ]
@@ -4294,7 +4299,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         lines.push(`models: ${discovered.length} (live)`);
         const optionalLegacyFallbackIds = new Set(["gemini-4-argon", "gemini-3.8-flash"]);
         const hasModernGemini4 = discovered.some((d) =>
-          /^gemini-4-(?:neon|carbon|hydrogen)$/i.test(d.id),
+          /^gemini-(?:4-(?:neon|carbon|hydrogen)|helium)$/i.test(d.id),
         );
         const missing = FALLBACK_MODELS.filter(
           (f) =>
@@ -5351,7 +5356,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   const consultCommandOptions = {
     description:
-      "Switch or one-shot consult model: /m <opus|sonnet|neon|argon|carbon|hydrogen|flash>[1|2|3|4] [prompt] (omit prompt to switch; with prompt, consults for 1 turn)",
+      "Switch or one-shot consult model: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] [prompt] (omit prompt to switch; with prompt, consults for 1 turn)",
     getArgumentCompletions: (argumentPrefix: string) => {
       const probedModelId = activeSessionCtx
         ? probeCtx(() =>

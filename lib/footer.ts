@@ -19,7 +19,7 @@ export const FOOTER_BRANCH_MAX_WIDTH = 28;
 export const FOOTER_SESSION_NAME_MAX_WIDTH = 28;
 
 const AGY_1M_CLAUDE_MODEL_RE = /^claude-(?:opus|sonnet)-(?:4-6|4-8|5-5)(?:$|[-@])/i;
-const AGY_GEMINI4_MODEL_RE = /^gemini-(?:4|pro-orchestrator)(?:$|[-@.])/i;
+const AGY_GEMINI4_MODEL_RE = /^gemini-(?:4|helium|pro-orchestrator)(?:$|[-@.])/i;
 const AUTO_COMPACT_OVERRIDE_RE = /^(\d+(?:\.\d+)?)\s*(%|k|m)?$/i;
 
 /**
