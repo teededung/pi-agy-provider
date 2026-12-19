@@ -9,6 +9,106 @@ import { EAGER_PI_BRIDGE_TOOLS, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-a
 import { removeIdsFromSummaryProto } from "./storage-hygiene.ts";
 import { collectSwarmMemberConversationIds } from "./swarm.ts";
 
+export interface SessionTitleSyncProbe {
+  sessionId: string;
+  conversationId?: string;
+  explicitName?: string;
+  leafId?: string;
+  entryCount?: number;
+}
+
+export interface SessionTitleSyncSnapshot {
+  synced?: {
+    sessionId: string;
+    conversationId: string;
+    explicitName?: string;
+    titleKey: string;
+  };
+  noTitle?: {
+    sessionId: string;
+    leafId: string;
+    entryCount?: number;
+  };
+}
+
+/**
+ * O(1) gate in front of `syncSessionNameToAgy` so the 2s poll and exit path
+ * never clone/scan `sessionManager.getEntries()` when the active conversation's
+ * title is already current.
+ */
+export class SessionTitleSyncGate {
+  #synced?: SessionTitleSyncSnapshot["synced"];
+  #noTitle?: SessionTitleSyncSnapshot["noTitle"];
+
+  get titleKey(): string | undefined {
+    return this.#synced?.titleKey;
+  }
+
+  snapshot(): SessionTitleSyncSnapshot {
+    return {
+      ...(this.#synced ? { synced: { ...this.#synced } } : {}),
+      ...(this.#noTitle ? { noTitle: { ...this.#noTitle } } : {}),
+    };
+  }
+
+  restore(snapshot: SessionTitleSyncSnapshot | undefined): void {
+    this.#synced = snapshot?.synced ? { ...snapshot.synced } : undefined;
+    this.#noTitle = snapshot?.noTitle ? { ...snapshot.noTitle } : undefined;
+  }
+
+  shouldSkip(probe: SessionTitleSyncProbe): boolean {
+    const explicit = probe.explicitName?.trim() || undefined;
+    if (
+      probe.conversationId &&
+      this.#synced &&
+      this.#synced.sessionId === probe.sessionId &&
+      this.#synced.conversationId === probe.conversationId &&
+      this.#synced.explicitName === explicit
+    ) {
+      return true;
+    }
+    if (
+      !explicit &&
+      this.#noTitle &&
+      this.#noTitle.sessionId === probe.sessionId &&
+      probe.entryCount !== undefined &&
+      this.#noTitle.entryCount === probe.entryCount &&
+      this.#noTitle.leafId === (probe.leafId ?? "")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  markSynced(state: {
+    sessionId: string;
+    conversationId: string;
+    explicitName?: string;
+    titleKey: string;
+  }): void {
+    this.#synced = {
+      sessionId: state.sessionId,
+      conversationId: state.conversationId,
+      explicitName: state.explicitName?.trim() || undefined,
+      titleKey: state.titleKey,
+    };
+    this.#noTitle = undefined;
+  }
+
+  markNoTitle(state: { sessionId: string; leafId?: string; entryCount?: number }): void {
+    this.#noTitle = {
+      sessionId: state.sessionId,
+      leafId: state.leafId ?? "",
+      entryCount: state.entryCount,
+    };
+  }
+
+  reset(): void {
+    this.#synced = undefined;
+    this.#noTitle = undefined;
+  }
+}
+
 export const AGY_METADATA_MAX_BYTES = 5 * 1024 * 1024;
 
 export interface AgyConversationMetadata {
@@ -267,65 +367,62 @@ export async function syncAgyConversationTitle(
   }
 
   // 2. Update conversation_summaries.db (both `title` and `raw_summary` protobuf)
-  try {
-    const dbPath = path.join(baseDir, "conversation_summaries.db");
-    const { execFile } = await import("node:child_process");
-    const sqlTitle = normalized.replace(/'/g, "''");
-    const sqlId = conversationId.replace(/'/g, "''");
-    const rawHex = await new Promise<string>((resolve) => {
-      execFile(
-        "sqlite3",
-        [
-          "-init",
-          "/dev/null",
-          "-batch",
-          "-noheader",
-          "-list",
-          dbPath,
-          `PRAGMA busy_timeout = 2000; SELECT hex(raw_summary) FROM conversation_summaries WHERE conversation_id = '${sqlId}';`,
-        ],
-        { timeout: 3000 },
-        (_err, stdout) => {
-          const lines = (stdout ?? "").trim().split(/\r?\n/).filter(Boolean);
-          resolve(lines[lines.length - 1]?.trim() ?? "");
-        },
-      );
-    });
-    let updateSql = `PRAGMA busy_timeout = 2000; UPDATE conversation_summaries SET title = '${sqlTitle}' WHERE conversation_id = '${sqlId}';`;
-    if (rawHex && /^[0-9A-Fa-f]+$/.test(rawHex)) {
-      const patched = patchProtobufTitleField(Buffer.from(rawHex, "hex"), normalized, true);
-      updateSql = `PRAGMA busy_timeout = 2000; UPDATE conversation_summaries SET title = '${sqlTitle}', raw_summary = X'${patched.toString("hex")}' WHERE conversation_id = '${sqlId}';`;
-    }
-    await new Promise<void>((resolve) => {
-      execFile(
-        "sqlite3",
-        ["-init", "/dev/null", "-batch", dbPath, updateSql],
-        { timeout: 3000 },
-        () => resolve(),
-      );
-    });
-    // Also update FTS5 search title on agy >= 1.5.26 so `/resume` search does not keep `<session_instructions>`
-    if (existsSync(dbPath)) {
-      let ftsDb: DatabaseSync | undefined;
-      try {
-        ftsDb = new DatabaseSync(dbPath);
-        ftsDb.exec("PRAGMA busy_timeout = 2000;");
-        ftsDb
-          .prepare("UPDATE conversations_fts SET title = ? WHERE LOWER(conversation_id) = ?")
-          .run(normalized, conversationId.toLowerCase());
-      } catch {
-        // Optional FTS table on older agy versions
-      } finally {
-        try {
-          ftsDb?.close();
-        } catch {
-          // Ignore close errors
+  //    in-process via DatabaseSync, skipping redundant writes & expensive FTS5
+  //    re-indexing when the stored title and protobuf already match `normalized`.
+  const dbPath = path.join(baseDir, "conversation_summaries.db");
+  if (existsSync(dbPath)) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA busy_timeout = 2000;");
+      const row = db
+        .prepare("SELECT title, raw_summary FROM conversation_summaries WHERE conversation_id = ?")
+        .get(conversationId) as { title?: string; raw_summary?: Uint8Array | null } | undefined;
+      if (row) {
+        const titleChanged = (row.title ?? "") !== normalized;
+        let nextBlob: Buffer | undefined;
+        let blobChanged = false;
+        if (row.raw_summary && row.raw_summary.byteLength > 0) {
+          const currentBuf = Buffer.from(row.raw_summary);
+          const patched = patchProtobufTitleField(currentBuf, normalized, true);
+          if (!patched.equals(currentBuf)) {
+            nextBlob = patched;
+            blobChanged = true;
+          }
+        }
+        if (titleChanged || blobChanged) {
+          if (nextBlob) {
+            db.prepare(
+              "UPDATE conversation_summaries SET title = ?, raw_summary = ? WHERE conversation_id = ?",
+            ).run(normalized, nextBlob, conversationId);
+          } else {
+            db.prepare(
+              "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?",
+            ).run(normalized, conversationId);
+          }
+        }
+        // Only update conversations_fts when the title actually changed so
+        // no-op startup syncs do not force FTS5 to re-index large transcripts.
+        if (titleChanged) {
+          try {
+            db.prepare(
+              "UPDATE conversations_fts SET title = ? WHERE LOWER(conversation_id) = ? AND title != ?",
+            ).run(normalized, conversationId.toLowerCase(), normalized);
+          } catch {
+            // Optional FTS table on older agy versions
+          }
         }
       }
+      updated = true;
+    } catch {
+      // Best-effort
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors
+      }
     }
-    updated = true;
-  } catch {
-    // Best-effort
   }
 
   // 3. Update cache/conversation_metadata.json if present (or touch .db so agy refreshes cache)

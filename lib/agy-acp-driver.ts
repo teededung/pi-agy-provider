@@ -149,6 +149,9 @@ interface ActiveAcpTurn {
   settleError?: (err: unknown) => void;
 }
 
+/** Keep synchronous post-shutdown VACUUM bounded to small DBs so Pi exit stays fast. */
+export const DEFAULT_SHUTDOWN_OPTIMIZE_MAX_BYTES = 8 * 1024 * 1024;
+
 export interface AgyAcpDriverSessionOptions {
   /** Override conversations directory for `AgyThoughtTracker` in tests. */
   conversationsDir?: string;
@@ -160,6 +163,8 @@ export interface AgyAcpDriverSessionOptions {
   probeSubagents?: (parentConversationId: string | undefined) => Promise<AgySubagentProbeResult>;
   /** Override cancel grace window before force-killing an unresponsive ACP server. */
   cancelGraceMs?: number;
+  /** Max DB size eligible for synchronous post-shutdown page_size VACUUM (default 8 MB). */
+  shutdownOptimizeMaxBytes?: number;
 }
 
 export function isBridgedToolName(name: string): boolean {
@@ -220,6 +225,7 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     parentConversationId: string | undefined,
   ) => Promise<AgySubagentProbeResult>;
   readonly #cancelGraceMs: number;
+  readonly #shutdownOptimizeMaxBytes: number;
 
   constructor(options: AgyAcpDriverSessionOptions = {}) {
     this.#conversationsDir = options.conversationsDir;
@@ -227,6 +233,8 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     this.#probeToolProcess = options.probeToolProcess ?? agyHasRunningToolProcess;
     this.#probeSubagents = options.probeSubagents ?? agyProbeSubagents;
     this.#cancelGraceMs = options.cancelGraceMs ?? CANCEL_GRACE_MS;
+    this.#shutdownOptimizeMaxBytes =
+      options.shutdownOptimizeMaxBytes ?? DEFAULT_SHUTDOWN_OPTIMIZE_MAX_BYTES;
   }
 
   run(request: AgyTurnRequest): Promise<AgyTurnOutcome> {
@@ -454,6 +462,7 @@ export class AgyAcpDriverSession implements AgyTurnExecutor {
     if (closedCid) {
       const opt = optimizeAgyConversationPageSize(closedCid, {
         conversationsDir: this.#conversationsDir,
+        ...(reason === "shutdown" ? { maxBytes: this.#shutdownOptimizeMaxBytes } : {}),
       });
       if (opt.status === "optimized") {
         this.#log(`optimize-page-size:${opt.beforePageSize}->${opt.afterPageSize}`);

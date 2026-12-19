@@ -168,6 +168,7 @@ import {
   type PersistedAgyReset,
 } from "./lib/conversation-state.ts";
 import {
+  SessionTitleSyncGate,
   deleteAgyConversationsForSessionFile,
   deleteDisposableAgyConversation,
   deriveFallbackAgyConversationTitle,
@@ -951,7 +952,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   }
 
   let activeSessionCtx: ExtensionContext | undefined;
-  let lastSyncedSessionTitleKey: string | undefined;
+  const titleSyncGate = new SessionTitleSyncGate();
   let trackedConversationId: string | undefined;
   let requestFooterRender: (() => void) | undefined;
   let invalidateFooter: (() => void) | undefined;
@@ -1025,7 +1026,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
               });
               return {
                 cwd: sm.getCwd?.() ?? liveCtx.cwd,
-                sessionName: sm.getSessionName?.()?.trim(),
+                sessionName: readCachedSessionName(sm),
                 model,
                 usingSubscription,
                 thinkingLevel: pi.getThinkingLevel?.() ?? "off",
@@ -1117,46 +1118,135 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   };
   process.once("exit", detachOnProcessExit);
 
+  let cachedSessionNameEntry:
+    | { sessionId: string; leafId: string; entryCount: number; name: string | undefined }
+    | undefined;
+
+  function readCachedSessionName(sm: {
+    getSessionId(): string;
+    getSessionName?(): string | undefined;
+    getLeafId?(): string | null;
+    getEntryCount?(): number;
+  }): string | undefined {
+    const sessionId = sm.getSessionId();
+    const leafId = sm.getLeafId?.() ?? "";
+    const entryCount = sm.getEntryCount?.();
+    // Pi's getSessionName() reverse-scans all fileEntries when unnamed; since
+    // appendSessionInfo() advances leafId + entryCount, caching by
+    // (sessionId, leafId, entryCount) keeps both the 2s poll and footer renders O(1).
+    if (
+      entryCount !== undefined &&
+      cachedSessionNameEntry &&
+      cachedSessionNameEntry.sessionId === sessionId &&
+      cachedSessionNameEntry.leafId === leafId &&
+      cachedSessionNameEntry.entryCount === entryCount
+    ) {
+      return cachedSessionNameEntry.name;
+    }
+    const sessionName = sm.getSessionName?.()?.trim() || undefined;
+    if (entryCount !== undefined) {
+      cachedSessionNameEntry = { sessionId, leafId, entryCount, name: sessionName };
+    }
+    return sessionName;
+  }
+
+  function probeSessionTitleContext(ctx: ExtensionContext) {
+    return probeCtx(() => {
+      if (ctx.model?.provider !== "antigravity") return { isAgy: false as const };
+      const sm = ctx.sessionManager as {
+        getSessionId(): string;
+        getSessionName?(): string | undefined;
+        getLeafId?(): string | null;
+        getEntryCount?(): number;
+      };
+      const sessionId = sm.getSessionId();
+      const leafId = sm.getLeafId?.() ?? "";
+      const entryCount = sm.getEntryCount?.();
+      const sessionName = readCachedSessionName(sm);
+      return {
+        isAgy: true as const,
+        sessionName,
+        sessionId,
+        leafId,
+        entryCount,
+      };
+    });
+  }
+
   async function syncSessionNameToAgy(
     ctx: ExtensionContext | undefined = activeSessionCtx,
     knownConversationId?: string,
+    preloadedEntries?: readonly unknown[],
+    options?: { skipDetach?: boolean },
   ): Promise<void> {
     if (!ctx) return;
-    const probe = probeCtx(() => ({
-      provider: ctx.model?.provider,
-      sessionName: ctx.sessionManager.getSessionName()?.trim(),
-      sessionId: ctx.sessionManager.getSessionId(),
-      entries: ctx.sessionManager.getEntries(),
-    }));
-    if (probe.stale || probe.value.provider !== "antigravity") return;
-    const explicitName = probe.value.sessionName || undefined;
-    const baseTitle = explicitName ?? deriveFallbackAgyConversationTitle(probe.value.entries);
-    if (!baseTitle) return;
-    const conversationId =
-      knownConversationId ?? (await runAntigravity(runtime, service.snapshot)).conversationId;
+    const fastProbe = probeSessionTitleContext(ctx);
+    if (fastProbe.stale || !fastProbe.value.isAgy) return;
+    const { sessionId, leafId, entryCount } = fastProbe.value;
+    const explicitName = fastProbe.value.sessionName;
+    let conversationId = knownConversationId ?? trackedConversationId;
+    if (
+      titleSyncGate.shouldSkip({
+        sessionId,
+        conversationId,
+        explicitName,
+        leafId,
+        entryCount,
+      })
+    ) {
+      return;
+    }
+    if (!conversationId) {
+      conversationId = (await runAntigravity(runtime, service.snapshot)).conversationId;
+      if (
+        conversationId &&
+        titleSyncGate.shouldSkip({
+          sessionId,
+          conversationId,
+          explicitName,
+          leafId,
+          entryCount,
+        })
+      ) {
+        return;
+      }
+    }
     if (!conversationId) return;
-    const sequence = resolveAgyConversationSequence(
-      probe.value.entries,
-      probe.value.sessionId,
-      conversationId,
-    );
+    let entries = preloadedEntries;
+    if (!entries) {
+      const entriesProbe = probeCtx(() => ctx.sessionManager.getEntries());
+      if (entriesProbe.stale) return;
+      entries = entriesProbe.value;
+    }
+    const baseTitle = explicitName ?? deriveFallbackAgyConversationTitle(entries);
+    if (!baseTitle) {
+      titleSyncGate.markNoTitle({ sessionId, leafId, entryCount });
+      return;
+    }
+    const sequence = resolveAgyConversationSequence(entries, sessionId, conversationId);
     const effectiveTitle = formatAgyConversationTitle(baseTitle, sequence);
     if (!effectiveTitle) return;
     const titleKey = `${conversationId}:${explicitName ? "explicit" : "fallback"}:${effectiveTitle}`;
-    if (titleKey === lastSyncedSessionTitleKey) return;
+    if (titleKey === titleSyncGate.titleKey) {
+      titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
+      return;
+    }
     if (!explicitName && !(await shouldApplyFallbackAgyTitle(conversationId))) {
-      lastSyncedSessionTitleKey = titleKey;
+      titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
       return;
     }
     if (await syncAgyConversationTitle(conversationId, effectiveTitle)) {
-      lastSyncedSessionTitleKey = titleKey;
-      detachAgyConversationBridgeMetadata(conversationId);
+      titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
+      if (!options?.skipDetach) {
+        detachAgyConversationBridgeMetadata(conversationId);
+      }
     }
   }
 
   const onSessionSelectorRename = async (sessionPath: string, nextName: string): Promise<void> => {
     const trimmed = nextName.trim();
     if (!trimmed || !activeSessionCtx) return;
+    cachedSessionNameEntry = undefined;
     const probe = probeCtx(() => ({
       sessionFile: activeSessionCtx?.sessionManager.getSessionFile(),
       currentName: activeSessionCtx?.sessionManager.getSessionName()?.trim(),
@@ -1347,13 +1437,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
    * Remove this instance's private discovery and descriptor cache.
    * Runs when the session leaves Antigravity models and on shutdown.
    */
-  async function teardownBridge(): Promise<void> {
-    const cid = await captureActiveConversationId();
+  async function teardownBridge(skipDetach = false): Promise<void> {
+    const cid = skipDetach ? undefined : await captureActiveConversationId();
     try {
       await bridgeManager.teardown();
     } finally {
       await piToolsAgent.remove();
-      detachConversationMetadata(cid);
+      if (!skipDetach) {
+        detachConversationMetadata(cid);
+      }
     }
   }
 
@@ -2731,18 +2823,26 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (event, ctx: ExtensionContext) => {
     const isReload = (event as { reason?: string } | undefined)?.reason === "reload";
     clearDeferredSessionTimers();
+    cachedSessionNameEntry = undefined;
     activeSessionCtx = ctx;
     void authSignalTracker.syncBaseline();
     ensureAuthSignalWatcher();
     armIdleDriverReleaseTimer();
-    const entriesProbe = probeCtx(() =>
-      typeof ctx.sessionManager.getEntries === "function"
-        ? ctx.sessionManager.getEntries()
-        : ctx.sessionManager.getBranch(),
-    );
-    toolSummaries.restoreFromEntries(entriesProbe.stale ? [] : entriesProbe.value);
+    const sessionReadProbe = probeCtx(() => {
+      const entries =
+        typeof ctx.sessionManager.getEntries === "function"
+          ? ctx.sessionManager.getEntries()
+          : ctx.sessionManager.getBranch();
+      const branch = ctx.sessionManager.getBranch();
+      const sessionId = ctx.sessionManager.getSessionId();
+      return { entries, branch, sessionId };
+    });
+    const sessionEntries = sessionReadProbe.stale ? [] : sessionReadProbe.value.entries;
+    const sessionBranch = sessionReadProbe.stale ? [] : sessionReadProbe.value.branch;
+    const sessionId = sessionReadProbe.stale ? "" : sessionReadProbe.value.sessionId;
+    toolSummaries.restoreFromEntries(sessionEntries);
     setAgyCompactingUi(false);
-    lastSyncedSessionTitleKey = undefined;
+    titleSyncGate.reset();
     oneShotConsult = undefined;
     lastConsultUsed = undefined;
     oneShotBoost = false;
@@ -2759,10 +2859,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     persistedGoalKey = undefined;
     const restoredGoal =
       event.reason !== "new" && event.reason !== "fork"
-        ? restorableAgyGoalState(
-            ctx.sessionManager.getBranch(),
-            ctx.sessionManager.getSessionId(),
-          )
+        ? restorableAgyGoalState(sessionBranch, sessionId)
         : undefined;
     activeGoal = restoredGoal
       ? {
@@ -2794,8 +2891,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const restored =
       event.reason !== "fork" && ctx.model?.provider === "antigravity"
         ? restorableAgyConversation(
-            ctx.sessionManager.getBranch(),
-            ctx.sessionManager.getSessionId(),
+            sessionBranch,
+            sessionId,
             ctx.cwd,
             getToolMode(),
             BRIDGE_ENABLED ? mcpConfig.serverName : undefined,
@@ -2809,8 +2906,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     let nativeForkedState: PersistedAgyConversation | undefined;
     if (!compatibleRestore && event.reason === "fork" && ctx.model?.provider === "antigravity") {
       const forkable = forkableAgyConversation(
-        ctx.sessionManager.getBranch(),
-        ctx.sessionManager.getSessionId(),
+        sessionBranch,
+        sessionId,
         ctx.cwd,
         getToolMode(),
         BRIDGE_ENABLED ? mcpConfig.serverName : undefined,
@@ -2827,7 +2924,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         if (forkedConversationId) {
           nativeForkedState = {
             ...forkable,
-            sessionId: ctx.sessionManager.getSessionId(),
+            sessionId,
             conversationId: forkedConversationId,
           };
           compatibleRestore = nativeForkedState;
@@ -2871,7 +2968,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       if (nativeForkedState) {
         pi.appendEntry(AGY_CONVERSATION_STATE_ENTRY, nativeForkedState);
       }
-      await syncSessionNameToAgy(ctx, compatibleRestore.conversationId);
+      await syncSessionNameToAgy(ctx, compatibleRestore.conversationId, sessionEntries);
     } else {
       observedContextTokens = undefined;
       persistedConversationKey = undefined;
@@ -3206,37 +3303,77 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     clearDeferredSessionTimers();
     usagePrewarmController?.abort();
     usagePrewarmController = undefined;
-    const initialConversationId = await captureActiveConversationId();
-    if (
-      !isReload &&
-      (!initialConversationId || (await agyConversationExists(initialConversationId)))
-    ) {
-      await syncSessionNameToAgy().catch(() => {});
-    }
+    const snapshotAtShutdown = await runAntigravity(runtime, service.snapshot).catch(() => undefined);
+    const shutdownConversationId = snapshotAtShutdown?.conversationId ?? trackedConversationId;
+
+    const clearSessionUiState = () => {
+      try {
+        setAgyCompactingUi(false);
+        tasksUi?.setStatus("antigravity", undefined);
+        tasksUi?.setWidget(AGY_STATUS_WIDGET_KEY, undefined);
+        tasksUi?.setWidget(AGY_TASKS_WIDGET_KEY, undefined);
+        tasksUi?.setWidget(AGY_ARTIFACTS_WIDGET_KEY, undefined);
+        tasksUi?.setStatus("agy-boost", undefined);
+        tasksUi?.setStatus("agy-teamwork", undefined);
+        tasksUi?.setStatus("agy-grill", undefined);
+        tasksUi?.setStatus("agy-consult", undefined);
+      } catch {
+        // UI may already be gone.
+      }
+      tasksUi = undefined;
+      widgetLiveCount = -1;
+      widgetArtifactCount = -1;
+      latestSwarmSnapshot = undefined;
+      swarmFooterHidden = false;
+      liveSteps = [];
+      lastRenderedLive = -1;
+      lastRenderedArtifacts = -1;
+      lastRenderedSubagents = -1;
+      lastRenderedSwarmKey = "";
+      lastRenderedStepsKey = "";
+      subagentRoster.clear();
+      widgetScanInFlight = false;
+    };
+
     if (sessionNamePollTimer) clearInterval(sessionNamePollTimer);
     sessionNamePollTimer = undefined;
     stopAuthWatcher?.();
     stopAuthWatcher = undefined;
     clearIdleDriverReleaseTimer();
-    activeSessionCtx = undefined;
-    agyAgentActive = false;
     if (widgetPollTimer) clearInterval(widgetPollTimer);
     widgetPollTimer = undefined;
     widgetScanQueued = false;
+    agyAgentActive = false;
+
+    // Non-reload shutdown: skip syncSessionNameToAgy if the current title is already synced.
+    if (!isReload && activeSessionCtx) {
+      const titleProbe = probeSessionTitleContext(activeSessionCtx);
+      const needsTitleSync =
+        !titleProbe.stale &&
+        titleProbe.value.isAgy &&
+        !titleSyncGate.shouldSkip({
+          sessionId: titleProbe.value.sessionId,
+          conversationId: shutdownConversationId,
+          explicitName: titleProbe.value.sessionName,
+          leafId: titleProbe.value.leafId,
+          entryCount: titleProbe.value.entryCount,
+        });
+      if (
+        needsTitleSync &&
+        (!shutdownConversationId || (await agyConversationExists(shutdownConversationId)))
+      ) {
+        await syncSessionNameToAgy(activeSessionCtx, shutdownConversationId, undefined, {
+          skipDetach: true,
+        }).catch(() => {});
+      }
+    }
+    activeSessionCtx = undefined;
+
     // Group ids signalled at the top of shutdown; survivors get SIGKILL after
     // service.close has given SIGTERM its grace. Every target in this set was
     // verified by live ancestry or a current lsof hold moments earlier.
-    // On `/reload`, the Pi process and active conversation stay alive (and
-    // globalThis[Symbol.for("pi-agy.agy-children")] preserves orphan tracking
-    // across extension reloads), so skip process/task sweeps and avoid killing
-    // the user's running background tasks.
     const sweepTargets = new Set<number>();
     if (!isReload) {
-      // Signal every process-group-leading child of our tracked agy processes.
-      // agy >= 1.2.0 runs tasks in their own process groups, so killAllAgyTrees
-      // (which only reaches agy's own group) leaves them running; ancestry is
-      // proof of ownership here — no per-task attribution needed — while agy is
-      // still alive to be their parent.
       try {
         const leaders = await agyGroupLeadingDescendants([...getAgyChildrenRegistry().live]);
         for (const pid of leaders) {
@@ -3246,20 +3383,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } catch {
         // Process scan failed; service.close and killAllAgyTrees still run.
       }
-      // Orphans recorded at earlier recycles are proven descendants of agy
-      // processes this pi spawned — ours regardless of which conversation the
-      // service snapshot currently names (or whether a /agy reset cleared it).
-      // signalVerifiedAgyOrphans re-checks each record's identity first, so a
-      // stale record can never signal a reused pid or a stranger's group.
       signalVerifiedAgyOrphans("SIGTERM");
-      // Stop any live agy background tasks so closing pi leaves nothing
-      // running silently. A task stop only ever signals proven log holders;
-      // recorded orphans were covered above, and advisory matches are never
-      // signalled.
       try {
-        const snapshot = await runAntigravity(runtime, service.snapshot);
-        if (snapshot.conversationId) {
-          const tasks = await listAgyTasks(snapshot.conversationId, {
+        if (shutdownConversationId) {
+          const tasks = await listAgyTasks(shutdownConversationId, {
             sessionCwd: tasksSessionCwd,
           });
           const live = tasks.filter((task) => task.pids.length > 0);
@@ -3273,79 +3400,46 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       }
     }
     // Close the runtime: aborts any in-flight agy child process, then tear
-    // down the Effect runtime.
-    const shutdownConversationId = (await captureActiveConversationId()) ?? initialConversationId;
+    // down the Effect runtime. Protect runtime.dispose / SIGKILL / orphan
+    // cleanup via finally so a teardownBridge() failure cannot skip them.
     try {
-      await runAntigravity(runtime, service.close);
-    } catch {
-      // Already closed.
-    }
-    process.removeListener("exit", detachOnProcessExit);
-    sessionSelectorRenameListeners.delete(onSessionSelectorRename);
-    detachConversationMetadata(shutdownConversationId);
-    await teardownBridge();
-    if (!isReload) {
-      sweepStalePiToolsConversations();
-    }
-    try {
-      setAgyCompactingUi(false);
-      tasksUi?.setStatus("antigravity", undefined);
-      tasksUi?.setWidget(AGY_STATUS_WIDGET_KEY, undefined);
-      tasksUi?.setWidget(AGY_TASKS_WIDGET_KEY, undefined);
-      tasksUi?.setWidget(AGY_ARTIFACTS_WIDGET_KEY, undefined);
-      tasksUi?.setStatus("agy-boost", undefined);
-      tasksUi?.setStatus("agy-teamwork", undefined);
-      tasksUi?.setStatus("agy-grill", undefined);
-      tasksUi?.setStatus("agy-consult", undefined);
-    } catch {
-      // UI may already be gone.
-    }
-    tasksUi = undefined;
-    widgetLiveCount = -1;
-    widgetArtifactCount = -1;
-    latestSwarmSnapshot = undefined;
-    swarmFooterHidden = false;
-    liveSteps = [];
-    lastRenderedLive = -1;
-    lastRenderedArtifacts = -1;
-    lastRenderedSubagents = -1;
-    lastRenderedSwarmKey = "";
-    lastRenderedStepsKey = "";
-    subagentRoster.clear();
-    widgetScanInFlight = false;
-    try {
-      await runtime.dispose();
-    } catch {
-      // Disposed gracefully
-    }
-    if (!isReload) {
-      // Escalate: any signalled group that still holds members ignored its
-      // SIGTERM — force it now. -pgid addresses the group, so a dead leader's
-      // pid can never be confused with a reused process. Recorded orphans go
-      // through signalVerifiedAgyOrphans again — identity is re-checked, never
-      // inherited from the earlier sweep.
       try {
-        for (const pgid of await agyGroupSurvivors(sweepTargets)) {
-          try {
-            process.kill(-pgid, "SIGKILL");
-          } catch {
-            // Group already gone.
-          }
-        }
+        await runAntigravity(runtime, service.close);
       } catch {
-        // Escalation scan failed; killAllAgyTrees still runs.
+        // Already closed.
       }
-      signalVerifiedAgyOrphans("SIGKILL");
-      // Sweep any remaining tracked agy process trees (including earlier turns
-      // that finished logically while grandchildren held stdio open).
-      killAllAgyTrees();
-    }
-    // Storage invariant: if `<cid>.db` was already deleted from disk before warm
-    // `agy acp` exited, `agy acp`'s SIGTERM handler can flush an orphan summary
-    // row into `conversation_summaries.db`. Purge any orphan index entry once the
-    // daemon has terminated so `conversation_summaries.db` matches `conversations/*.db`.
-    if (shutdownConversationId && !(await agyConversationExists(shutdownConversationId))) {
-      await deleteDisposableAgyConversation(shutdownConversationId).catch(() => {});
+      process.removeListener("exit", detachOnProcessExit);
+      sessionSelectorRenameListeners.delete(onSessionSelectorRename);
+      detachConversationMetadata(shutdownConversationId);
+      await teardownBridge(true);
+      if (!isReload) {
+        sweepStalePiToolsConversations();
+      }
+    } finally {
+      clearSessionUiState();
+      try {
+        await runtime.dispose();
+      } catch {
+        // Disposed gracefully
+      }
+      if (!isReload) {
+        try {
+          for (const pgid of await agyGroupSurvivors(sweepTargets)) {
+            try {
+              process.kill(-pgid, "SIGKILL");
+            } catch {
+              // Group already gone.
+            }
+          }
+        } catch {
+          // Escalation scan failed; killAllAgyTrees still runs.
+        }
+        signalVerifiedAgyOrphans("SIGKILL");
+        killAllAgyTrees();
+      }
+      if (shutdownConversationId && !(await agyConversationExists(shutdownConversationId))) {
+        await deleteDisposableAgyConversation(shutdownConversationId).catch(() => {});
+      }
     }
   });
 
@@ -4055,6 +4149,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         return;
       }
       pi.setSessionName(name);
+      cachedSessionNameEntry = undefined;
       const sessionName = pi.getSessionName() ?? ctx.sessionManager.getSessionName();
       if (sessionName && sessionName !== name) {
         ctx.ui.notify(
