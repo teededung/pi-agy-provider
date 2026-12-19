@@ -182,6 +182,13 @@ import {
   syncAgyConversationTitle,
 } from "./lib/conversation-metadata.ts";
 import {
+  clearAgyReloadHandoff,
+  commitAgyReloadHandoff,
+  computeReloadHandoffFingerprint,
+  peekAgyReloadHandoff,
+  stashAgyReloadHandoff,
+} from "./lib/reload-handoff.ts";
+import {
   formatAgyStorageHealthLines,
   formatAgyStorageOptimizeReport,
   inspectAgyStorageHealth,
@@ -268,6 +275,7 @@ import {
   AntigravityRuntime,
   createAntigravityRuntime,
   runAntigravity,
+  type AntigravityRuntimeShape,
   type AntigravityStateSnapshot,
 } from "./src/runtime.ts";
 
@@ -650,6 +658,81 @@ export function installModelSelectorSelectionPatch(
 
 installModelSelectorSelectionPatch();
 
+/**
+ * Top-level constructors for long-lived resources preserved across `/reload`.
+ * Keeping these factories outside `antigravityExtension(pi)` prevents V8's
+ * shared closure context from pinning the first extension instance's `pi`
+ * handle in memory across reloads.
+ */
+function createReloadableRuntime(liveActivitySink: { current: (activity: AgyActivity) => void }) {
+  return createAntigravityRuntime(undefined, {
+    onLiveActivity: (activity) => liveActivitySink.current(activity),
+  });
+}
+
+function createReloadableBridgeManager(
+  bridge: AgyPiBridge,
+  bridgeToken: string,
+  enabled: boolean,
+  mcpConfig: ReturnType<typeof createPrivateMcpConfig>,
+  notifyWarningSink: { current: (message: string) => void },
+) {
+  return createBridgeLifecycleManager({
+    bridge,
+    bridgeToken,
+    enabled,
+    writeMcpConfig: async (_serverName, url, token) => mcpConfig.write(url, token),
+    removeMcpConfig: async () => mcpConfig.remove(),
+    evictMcpCache: removeMcpCacheEntry,
+    notifyWarning: (message) => notifyWarningSink.current(message),
+  });
+}
+
+function createHandoffSyncExitCleanup(
+  mcpConfig: ReturnType<typeof createPrivateMcpConfig>,
+  piToolsAgent: ReturnType<typeof createPiToolsAgent>,
+  conversationId: string | undefined,
+): () => void {
+  return () => {
+    if (conversationId) {
+      detachAgyConversationBridgeMetadata(conversationId, undefined, { busyTimeoutMs: 150 });
+    }
+    piToolsAgent.removeSync();
+    mcpConfig.removeSync();
+  };
+}
+
+function createHandoffDispose(
+  runtime: ReturnType<typeof createAntigravityRuntime>,
+  service: AntigravityRuntimeShape,
+  bridgeManager: ReturnType<typeof createBridgeLifecycleManager>,
+  piToolsAgent: ReturnType<typeof createPiToolsAgent>,
+  conversationId: string | undefined,
+): () => Promise<void> {
+  return async () => {
+    try {
+      await runAntigravity(runtime, service.close);
+    } catch {
+      // Already closed.
+    }
+    if (conversationId) {
+      detachAgyConversationBridgeMetadata(conversationId, undefined, { busyTimeoutMs: 250 });
+    }
+    try {
+      await bridgeManager.teardown();
+    } catch {
+      // Best-effort bridge teardown
+    } finally {
+      await piToolsAgent.remove().catch(() => {});
+    }
+    try {
+      await runtime.dispose();
+    } catch {
+      // Disposed gracefully
+    }
+  };
+}
+
 export default function antigravityExtension(pi: ExtensionAPI): void {
   pi.registerFlag("agy-tools", {
     description: "Antigravity tool mode: native or pi (execute work through Pi tools)",
@@ -683,6 +766,19 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   installSessionSelectorDeletePatch();
   installModelSelectorSelectionPatch();
   installAgyDeathHooks();
+  // Do NOT call getToolMode() here: Pi populates CLI flags (`--agy-tools`)
+  // after the extension factory runs. Tool/driver/auth compatibility of any
+  // warm reload handoff is validated in `session_start`.
+  const reloadFingerprint = computeReloadHandoffFingerprint();
+  const { adopted: adoptedReload } = peekAgyReloadHandoff(reloadFingerprint);
+  let pendingReloadCompatibility = adoptedReload
+    ? {
+        toolMode: adoptedReload.toolMode,
+        driverMode: adoptedReload.driverMode,
+        bridgeEnabled: adoptedReload.bridgeEnabled,
+      }
+    : undefined;
+
   const toolSummaries = new ToolSummaryTracker();
   const persistToolSummaries = (): void => {
     const dirty = toolSummaries.flushDirty();
@@ -693,15 +789,29 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       // Session may be stale or read-only.
     }
   };
-  const runtime = createAntigravityRuntime(undefined, {
-    onLiveActivity: (activity) => {
-      if (activity.type === "tool_start" || activity.type === "tool_summary") {
-        toolSummaries.recordToolStart(activity, mcpConfig.serverName);
-        persistToolSummaries();
-      }
-    },
-  });
-  const service = runtime.runSync(AntigravityRuntime);
+  const mcpConfig = adoptedReload?.mcpConfig ?? createPrivateMcpConfig();
+  const bridge = adoptedReload?.bridge ?? new AgyPiBridge(mcpConfig.serverName);
+  const bridgeToken = adoptedReload?.bridgeToken ?? randomUUID();
+  const piToolsAgent =
+    adoptedReload?.piToolsAgent ??
+    createPiToolsAgent(
+      path.join(mcpConfig.directory, ".agents", "agents"),
+      path.join(mcpConfig.directory, "acp-agent", ".agents", "agents"),
+    );
+  const liveActivitySink = adoptedReload?.liveActivitySink ?? {
+    current: (_activity: AgyActivity) => {},
+  };
+  liveActivitySink.current = (activity: AgyActivity) => {
+    if (activity.type === "tool_start" || activity.type === "tool_summary") {
+      toolSummaries.recordToolStart(activity, mcpConfig.serverName);
+      persistToolSummaries();
+    }
+  };
+  const notifyWarningSink = adoptedReload?.notifyWarningSink ?? {
+    current: (_message: string) => {},
+  };
+  const runtime = adoptedReload?.runtime ?? createReloadableRuntime(liveActivitySink);
+  const service = adoptedReload?.service ?? runtime.runSync(AntigravityRuntime);
   const replay = new AgyReplayStore();
   let currentCache = getInitialModelCache();
   let observedContextTokens: number | undefined;
@@ -953,7 +1063,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   let activeSessionCtx: ExtensionContext | undefined;
   const titleSyncGate = new SessionTitleSyncGate();
-  let trackedConversationId: string | undefined;
+  titleSyncGate.restore(adoptedReload?.titleSyncSnapshot);
+  let trackedConversationId: string | undefined = adoptedReload?.trackedConversationId;
   let requestFooterRender: (() => void) | undefined;
   let invalidateFooter: (() => void) | undefined;
   let agyFooterInstalled = false;
@@ -1205,20 +1316,23 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
     if (!conversationId) {
       conversationId = (await runAntigravity(runtime, service.snapshot)).conversationId;
-      if (
-        conversationId &&
-        titleSyncGate.shouldSkip({
-          sessionId,
-          conversationId,
-          explicitName,
-          leafId,
-          entryCount,
-        })
-      ) {
-        return;
+      if (conversationId) {
+        trackedConversationId = conversationId;
+        if (
+          titleSyncGate.shouldSkip({
+            sessionId,
+            conversationId,
+            explicitName,
+            leafId,
+            entryCount,
+          })
+        ) {
+          return;
+        }
       }
     }
     if (!conversationId) return;
+
     let entries = preloadedEntries;
     if (!entries) {
       const entriesProbe = probeCtx(() => ctx.sessionManager.getEntries());
@@ -1245,7 +1359,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (await syncAgyConversationTitle(conversationId, effectiveTitle)) {
       titleSyncGate.markSynced({ sessionId, conversationId, explicitName, titleKey });
       if (!options?.skipDetach) {
-        detachAgyConversationBridgeMetadata(conversationId);
+        detachAgyConversationBridgeMetadata(conversationId, undefined, { busyTimeoutMs: 250 });
       }
     }
   }
@@ -1349,13 +1463,6 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   // --- Pi-tool bridge setup -------------------------------------------------
 
-  const mcpConfig = createPrivateMcpConfig();
-  const bridge = new AgyPiBridge(mcpConfig.serverName);
-  const bridgeToken = randomUUID();
-  const piToolsAgent = createPiToolsAgent(
-    path.join(mcpConfig.directory, ".agents", "agents"),
-    path.join(mcpConfig.directory, "acp-agent", ".agents", "agents"),
-  );
   bridge.requireToken(bridgeToken);
   bridge.setOnCall((call) => {
     const cleanedArgs = toolSummaries.recordBridgeCall(
@@ -1366,17 +1473,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     return service.pushBridgeCall({ ...call, args: cleanedArgs });
   });
 
-  const bridgeManager = createBridgeLifecycleManager({
-    bridge,
-    bridgeToken,
-    enabled: BRIDGE_ENABLED,
-    writeMcpConfig: async (_serverName, url, token) => mcpConfig.write(url, token),
-    removeMcpConfig: async () => mcpConfig.remove(),
-    evictMcpCache: removeMcpCacheEntry,
-    // tasksUi is populated by the session_start handler; read it lazily so a
-    // warning raised before UI attach is simply dropped rather than throwing.
-    notifyWarning: (message) => tasksUi?.notify(message, "warning"),
-  });
+  // tasksUi is populated by the session_start handler; read it lazily via sink
+  // so warm `/reload` handoff rebinds warnings to the newly loaded instance.
+  notifyWarningSink.current = (message) => tasksUi?.notify(message, "warning");
+  const bridgeManager =
+    adoptedReload?.bridgeManager ??
+    createReloadableBridgeManager(
+      bridge,
+      bridgeToken,
+      BRIDGE_ENABLED,
+      mcpConfig,
+      notifyWarningSink,
+    );
 
   /** Prepare private MCP discovery before agy scans its workspace at startup. */
   function validateToolMode(mode: AgyToolMode): void {
@@ -1403,22 +1511,28 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         ui ? (warning) => ui.notify(warning, "warning") : undefined,
       );
     }
+    const wasRegistered = bridgeManager.isRegistered();
     const registered = await bridgeManager.ensureRegistered((warning) =>
       ui?.notify(warning, "warning"),
     );
+    if (wasRegistered && registered) {
+      bridge.refreshTools();
+    }
     if (mode === "pi") {
       const url = bridge.url;
       if (!registered || !url) {
         throw new Error("antigravity: Pi tool mode requires a registered Pi-tool bridge.");
       }
-      const binaryCheck = await checkAgyBinary().catch(() => undefined);
-      const includeUpdateSteps = Boolean(
-        binaryCheck?.ok && supportsAgyUpdateSteps(binaryCheck.version),
-      );
-      await piToolsAgent.prepare(
-        { serverName: bridge.serverName, url, token: bridgeToken },
-        { includeUpdateSteps },
-      );
+      if (!piToolsAgent.isPrepared()) {
+        const binaryCheck = await checkAgyBinary().catch(() => undefined);
+        const includeUpdateSteps = Boolean(
+          binaryCheck?.ok && supportsAgyUpdateSteps(binaryCheck.version),
+        );
+        await piToolsAgent.prepare(
+          { serverName: bridge.serverName, url, token: bridgeToken },
+          { includeUpdateSteps },
+        );
+      }
     }
   }
 
@@ -1563,7 +1677,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   let widgetScanInFlight = false;
   let widgetScanQueued = false;
   let agyAgentActive = false;
-  const authSignalTracker = new AgyAuthSignalTracker();
+  const authSignalTracker = adoptedReload?.authSignalTracker ?? new AgyAuthSignalTracker();
   let authReconcileInFlight = false;
   let stopAuthWatcher: (() => void) | undefined;
   let idleReleaseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2829,10 +2943,48 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx: ExtensionContext) => {
     const isReload = (event as { reason?: string } | undefined)?.reason === "reload";
+    const reloadMeta = pendingReloadCompatibility;
+    pendingReloadCompatibility = undefined;
+    let adoptedWarmReload = isReload && Boolean(reloadMeta);
     clearDeferredSessionTimers();
     cachedSessionNameEntry = undefined;
     activeSessionCtx = ctx;
-    void authSignalTracker.syncBaseline();
+
+    // Validate warm reload compatibility AFTER Pi has populated CLI flags (`--agy-tools`)
+    // and loaded settings (`antigravity.driver`, auth state).
+    if (adoptedWarmReload && reloadMeta) {
+      const effectiveToolMode = getToolMode();
+      const effectiveDriverMode = resolveAgyDriverMode();
+      if (effectiveDriverMode !== reloadMeta.driverMode) {
+        await runAntigravity(runtime, service.switchDriverMode(effectiveDriverMode)).catch(() => {});
+      }
+      if (
+        effectiveToolMode !== reloadMeta.toolMode ||
+        BRIDGE_ENABLED !== reloadMeta.bridgeEnabled
+      ) {
+        await teardownBridge(true).catch(() => {});
+        adoptedWarmReload = false;
+      } else if (
+        ctx.model?.provider !== "antigravity" &&
+        (bridgeManager.isRegistered() || bridgeManager.isRunning())
+      ) {
+        // Do not keep an idle Antigravity TCP bridge open on non-agy sessions.
+        await teardownBridge(true).catch(() => {});
+      }
+      const authChanged = await authSignalTracker.detectExternalChange().catch(() => false);
+      if (authChanged) {
+        await runAntigravity(runtime, service.recycleIdle("auth-change")).catch(() => false);
+        triggerUsagePrewarm(ctx, { staleMs: 0 });
+        void discoverModels(true)
+          .then((fresh) => {
+            currentCache = fresh;
+            registerAntigravityProvider(fresh.models);
+          })
+          .catch(() => {});
+      }
+    } else {
+      await authSignalTracker.syncBaseline().catch(() => {});
+    }
     ensureAuthSignalWatcher();
     armIdleDriverReleaseTimer();
     const sessionReadProbe = probeCtx(() => {
@@ -2849,7 +3001,9 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const sessionId = sessionReadProbe.stale ? "" : sessionReadProbe.value.sessionId;
     toolSummaries.restoreFromEntries(sessionEntries);
     setAgyCompactingUi(false);
-    titleSyncGate.reset();
+    if (!adoptedWarmReload) {
+      titleSyncGate.reset();
+    }
     oneShotConsult = undefined;
     lastConsultUsed = undefined;
     oneShotBoost = false;
@@ -3310,6 +3464,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     clearDeferredSessionTimers();
     usagePrewarmController?.abort();
     usagePrewarmController = undefined;
+
     const snapshotAtShutdown = await runAntigravity(runtime, service.snapshot).catch(() => undefined);
     const shutdownConversationId = snapshotAtShutdown?.conversationId ?? trackedConversationId;
 
@@ -3352,6 +3507,60 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     widgetScanQueued = false;
     agyAgentActive = false;
 
+    // Never hand off a runtime with an in-flight async lifecycle transition
+    // (e.g. pendingLeaveAgyPromise from `/model`, switchingToolMode, or a live
+    // turn) or when the session has already left Antigravity for another
+    // provider — fall back to cold teardown so no old async switch mutates the
+    // new instance and no idle TCP bridge lingers on non-agy sessions.
+    const canWarmReload =
+      isReload &&
+      Boolean(selectedModelKey?.startsWith("antigravity:")) &&
+      !pendingLeaveAgyPromise &&
+      !switchingToolMode &&
+      !snapshotAtShutdown?.hasLiveTurn;
+
+    if (canWarmReload) {
+      activeSessionCtx = undefined;
+      sessionSelectorRenameListeners.delete(onSessionSelectorRename);
+      clearSessionUiState();
+      const stashedCid = shutdownConversationId;
+      const liveExecutorMode = snapshotAtShutdown?.executor.mode;
+      const stashedDriverMode: AgyDriverMode =
+        liveExecutorMode === "persistent"
+          ? "stream-json"
+          : liveExecutorMode === "acp" || liveExecutorMode === "one-shot"
+            ? liveExecutorMode
+            : resolveAgyDriverMode();
+      stashAgyReloadHandoff({
+        fingerprint: reloadFingerprint,
+        runtime,
+        service,
+        bridge,
+        bridgeToken,
+        bridgeManager,
+        mcpConfig,
+        piToolsAgent,
+        authSignalTracker,
+        toolMode: getToolMode(),
+        driverMode: stashedDriverMode,
+        bridgeEnabled: BRIDGE_ENABLED,
+        trackedConversationId: stashedCid,
+        titleSyncSnapshot: titleSyncGate.snapshot(),
+        liveActivitySink,
+        notifyWarningSink,
+        syncExitCleanup: createHandoffSyncExitCleanup(mcpConfig, piToolsAgent, stashedCid),
+        dispose: createHandoffDispose(runtime, service, bridgeManager, piToolsAgent, stashedCid),
+      });
+      // Remove our own exit listener AFTER stashAgyReloadHandoff has attached
+      // the slot's exit listener so there is zero gap without sync cleanup.
+      process.removeListener("exit", detachOnProcessExit);
+      return;
+    }
+
+    if (pendingLeaveAgyPromise) {
+      await pendingLeaveAgyPromise.catch(() => {});
+    }
+
     // Non-reload shutdown: skip syncSessionNameToAgy if the current title is already synced.
     if (!isReload && activeSessionCtx) {
       const titleProbe = probeSessionTitleContext(activeSessionCtx);
@@ -3375,12 +3584,18 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       }
     }
     activeSessionCtx = undefined;
+    await clearAgyReloadHandoff();
 
     // Group ids signalled at the top of shutdown; survivors get SIGKILL after
     // service.close has given SIGTERM its grace. Every target in this set was
     // verified by live ancestry or a current lsof hold moments earlier.
     const sweepTargets = new Set<number>();
     if (!isReload) {
+      // Signal every process-group-leading child of our tracked agy processes.
+      // agy >= 1.2.0 runs tasks in their own process groups, so killAllAgyTrees
+      // (which only reaches agy's own group) leaves them running; ancestry is
+      // proof of ownership here — no per-task attribution needed — while agy is
+      // still alive to be their parent.
       try {
         const leaders = await agyGroupLeadingDescendants([...getAgyChildrenRegistry().live]);
         for (const pid of leaders) {
@@ -3390,7 +3605,16 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       } catch {
         // Process scan failed; service.close and killAllAgyTrees still run.
       }
+      // Orphans recorded at earlier recycles are proven descendants of agy
+      // processes this pi spawned — ours regardless of which conversation the
+      // service snapshot currently names (or whether a /agy reset cleared it).
+      // signalVerifiedAgyOrphans re-checks each record's identity first, so a
+      // stale record can never signal a reused pid or a stranger's group.
       signalVerifiedAgyOrphans("SIGTERM");
+      // Stop any live agy background tasks so closing pi leaves nothing
+      // running silently. A task stop only ever signals proven log holders;
+      // recorded orphans were covered above, and advisory matches are never
+      // signalled.
       try {
         if (shutdownConversationId) {
           const tasks = await listAgyTasks(shutdownConversationId, {
@@ -3420,15 +3644,24 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       // Exit detaches ONLY this instance's own conversation (never blocks on
       // other processes' locked DBs; stale orphans are swept off-thread).
       detachConversationMetadata(shutdownConversationId, 250);
-      await teardownBridge(true);
-    } finally {
+      try {
+        await teardownBridge(true);
+      } catch {
+        // Best-effort bridge teardown; always continue to runtime.dispose & SIGKILL.
+      }
       clearSessionUiState();
+    } finally {
       try {
         await runtime.dispose();
       } catch {
         // Disposed gracefully
       }
       if (!isReload) {
+        // Escalate: any signalled group that still holds members ignored its
+        // SIGTERM — force it now. -pgid addresses the group, so a dead leader's
+        // pid can never be confused with a reused process. Recorded orphans go
+        // through signalVerifiedAgyOrphans again — identity is re-checked, never
+        // inherited from the earlier sweep.
         try {
           for (const pgid of await agyGroupSurvivors(sweepTargets)) {
             try {
@@ -3441,8 +3674,14 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           // Escalation scan failed; killAllAgyTrees still runs.
         }
         signalVerifiedAgyOrphans("SIGKILL");
+        // Sweep any remaining tracked agy process trees (including earlier turns
+        // that finished logically while grandchildren held stdio open).
         killAllAgyTrees();
       }
+      // Storage invariant: if `<cid>.db` was already deleted from disk before warm
+      // `agy acp` exited, `agy acp`'s SIGTERM handler can flush an orphan summary
+      // row into `conversation_summaries.db`. Purge any orphan index entry once the
+      // daemon has terminated so `conversation_summaries.db` matches `conversations/*.db`.
       if (shutdownConversationId && !(await agyConversationExists(shutdownConversationId))) {
         await deleteDisposableAgyConversation(shutdownConversationId).catch(() => {});
       }
@@ -4036,12 +4275,12 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     try {
       const previousConversationId = await captureActiveConversationId();
       await runAntigravity(runtime, service.setSession(session.value.cwd, undefined, true));
-      detachConversationMetadata(previousConversationId);
+      detachConversationMetadata(previousConversationId, 250);
       appendConversationReset(ctx);
       subagentRoster.clear();
       setAgyTasksWidget(0);
       setAgyArtifactsWidget(0);
-      await teardownBridge();
+      await teardownBridge(true);
       toolMode = next;
       refreshSkillTools();
       if (session.value.provider === "antigravity") await ensureBridgeRegistered(ctx.ui);
@@ -4154,8 +4393,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         }
         return;
       }
-      pi.setSessionName(name);
       cachedSessionNameEntry = undefined;
+      pi.setSessionName(name);
       const sessionName = pi.getSessionName() ?? ctx.sessionManager.getSessionName();
       if (sessionName && sessionName !== name) {
         ctx.ui.notify(
@@ -5553,4 +5792,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     ...consultCommandOptions,
     description: `${consultCommandOptions.description} (alias for /m)`,
   });
+
+  // Commit warm reload handoff ownership ONLY after the new extension factory
+  // has initialized completely without throwing.
+  if (adoptedReload) {
+    commitAgyReloadHandoff(adoptedReload);
+  }
 }
