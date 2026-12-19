@@ -177,8 +177,8 @@ import {
   readAgyConversationMetadata,
   renameAgyConversationsForSessionFile,
   resolveAgyConversationSequence,
+  scheduleBackgroundPiToolsSweep,
   shouldApplyFallbackAgyTitle,
-  sweepStalePiToolsConversations,
   syncAgyConversationTitle,
 } from "./lib/conversation-metadata.ts";
 import {
@@ -1102,17 +1102,24 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     return cid;
   }
 
-  function detachConversationMetadata(conversationId: string | undefined): void {
+  function detachConversationMetadata(
+    conversationId: string | undefined,
+    busyTimeoutMs?: number,
+  ): void {
     if (!conversationId) return;
     if (trackedConversationId === conversationId) {
       trackedConversationId = undefined;
     }
-    detachAgyConversationBridgeMetadata(conversationId);
+    detachAgyConversationBridgeMetadata(
+      conversationId,
+      undefined,
+      busyTimeoutMs !== undefined ? { busyTimeoutMs } : undefined,
+    );
   }
 
   const detachOnProcessExit = () => {
     sessionSelectorRenameListeners.delete(onSessionSelectorRename);
-    detachConversationMetadata(trackedConversationId);
+    detachConversationMetadata(trackedConversationId, 150);
     piToolsAgent.removeSync();
     mcpConfig.removeSync();
   };
@@ -2939,12 +2946,12 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       service.setSession(ctx.cwd, undefined, !compatibleRestore && event.reason !== "new"),
     );
     if (previousConversationId && previousConversationId !== compatibleRestore?.conversationId) {
-      detachConversationMetadata(previousConversationId);
+      detachConversationMetadata(previousConversationId, 250);
     }
     if (!isReload) {
       deferredSweepTimer = setTimeout(() => {
         deferredSweepTimer = undefined;
-        sweepStalePiToolsConversations();
+        void scheduleBackgroundPiToolsSweep();
       }, 1_500);
       deferredSweepTimer.unref?.();
     }
@@ -3410,11 +3417,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       }
       process.removeListener("exit", detachOnProcessExit);
       sessionSelectorRenameListeners.delete(onSessionSelectorRename);
-      detachConversationMetadata(shutdownConversationId);
+      // Exit detaches ONLY this instance's own conversation (never blocks on
+      // other processes' locked DBs; stale orphans are swept off-thread).
+      detachConversationMetadata(shutdownConversationId, 250);
       await teardownBridge(true);
-      if (!isReload) {
-        sweepStalePiToolsConversations();
-      }
     } finally {
       clearSessionUiState();
       try {

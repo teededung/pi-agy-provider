@@ -1,13 +1,39 @@
-import { existsSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, promises as fs, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { piConfigDir } from "./config.ts";
+import {
+  DEFAULT_SWEEP_BUSY_TIMEOUT_MS,
+  bridgeDirStillExists,
+  isBridgeWorkspaceUri,
+  isPiToolsAgentName,
+  splitAgyTrajectoryBridgeMetadata,
+  stripAgySummaryBridgeMetadata,
+  stripAgyTrajectoryBridgeMetadata,
+  stripBridgeMetadataFromJsonCache,
+  stripBridgeMetadataFromSummariesRow,
+  sweepStalePiToolsConversations,
+  sweepStalePiToolsConversationsDetailed,
+  type SweepPiToolsDetailedResult,
+  type SweepPiToolsOptions,
+} from "./pi-tools-sweep.mjs";
 import { PI_TOOLS_AGENT_DESCRIPTION } from "./prompt.ts";
 import { EAGER_PI_BRIDGE_TOOLS, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
 import { removeIdsFromSummaryProto } from "./storage-hygiene.ts";
 import { collectSwarmMemberConversationIds } from "./swarm.ts";
+
+export {
+  isPiToolsAgentName,
+  stripAgySummaryBridgeMetadata,
+  stripAgyTrajectoryBridgeMetadata,
+  sweepStalePiToolsConversations,
+  sweepStalePiToolsConversationsDetailed,
+  type SweepPiToolsDetailedResult,
+  type SweepPiToolsOptions,
+};
 
 export interface SessionTitleSyncProbe {
   sessionId: string;
@@ -978,33 +1004,6 @@ export async function renameAgyConversationsForSessionFile(
 const PI_TOOLS_AGENT_MARKER = Buffer.from("pi-tools-", "utf-8");
 const BRIDGE_PATH_MARKER = Buffer.from("/antigravity/bridges/", "utf-8");
 
-function isBridgeWorkspaceUri(uri: string): boolean {
-  return uri.includes("/antigravity/bridges/");
-}
-
-export function isPiToolsAgentName(name: unknown): name is string {
-  return typeof name === "string" && name.startsWith("pi-tools-");
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function bridgeDirStillExists(uri: string): boolean {
-  try {
-    const filePath = uri.startsWith("file://") ? fileURLToPath(uri) : uri;
-    return existsSync(filePath);
-  } catch {
-    return false;
-  }
-}
-
 const detachedTrajectoryBridgeFields = new Map<string, Buffer>();
 const BROKEN_SOURCELESS_TOOL_FIELD = Buffer.from("\x1a\x10\x0a\x0egenerate_image", "binary");
 
@@ -1031,75 +1030,6 @@ function pbBytesField(fieldNumber: number, payload: string | Uint8Array): Buffer
         ? payload
         : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
   return Buffer.concat([encodeVarint((fieldNumber << 3) | 2), encodeVarint(bytes.length), bytes]);
-}
-
-function splitAgyTrajectoryBridgeMetadata(buf: Uint8Array): {
-  cleaned: Buffer;
-  stripped: Buffer;
-} {
-  const source = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
-  const cleanedChunks: Buffer[] = [];
-  const strippedChunks: Buffer[] = [];
-  let offset = 0;
-
-  while (offset < source.length) {
-    const fieldStart = offset;
-    const tagInfo = readVarint(source, offset);
-    if (!tagInfo) return { cleaned: source, stripped: Buffer.alloc(0) };
-    const tag = tagInfo.value;
-    const fieldNumber = tag >>> 3;
-    const wireType = tag & 0x07;
-    offset = tagInfo.next;
-
-    if (wireType === 0) {
-      const val = readVarint(source, offset);
-      if (!val) return { cleaned: source, stripped: Buffer.alloc(0) };
-      offset = val.next;
-      cleanedChunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 1) {
-      if (offset + 8 > source.length) return { cleaned: source, stripped: Buffer.alloc(0) };
-      offset += 8;
-      cleanedChunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 5) {
-      if (offset + 4 > source.length) return { cleaned: source, stripped: Buffer.alloc(0) };
-      offset += 4;
-      cleanedChunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 2) {
-      const lenInfo = readVarint(source, offset);
-      if (!lenInfo || lenInfo.next + lenInfo.value > source.length) {
-        return { cleaned: source, stripped: Buffer.alloc(0) };
-      }
-      const bodyStart = lenInfo.next;
-      const bodyEnd = bodyStart + lenInfo.value;
-      offset = bodyEnd;
-      const body = source.subarray(bodyStart, bodyEnd);
-      if (
-        ((fieldNumber === 4 || fieldNumber === 10) && body.includes(PI_TOOLS_AGENT_MARKER)) ||
-        ((fieldNumber === 1 || fieldNumber === 7) && body.includes(BRIDGE_PATH_MARKER))
-      ) {
-        strippedChunks.push(source.subarray(fieldStart, bodyEnd));
-        continue;
-      }
-      cleanedChunks.push(source.subarray(fieldStart, bodyEnd));
-    } else {
-      return { cleaned: source, stripped: Buffer.alloc(0) };
-    }
-  }
-
-  return {
-    cleaned: Buffer.concat(cleanedChunks),
-    stripped: Buffer.concat(strippedChunks),
-  };
-}
-
-/**
- * Strip session-owned `pi-tools-*` custom agent fields (4, 10) and private
- * `/antigravity/bridges/<instance>` workspace fields (1, 7) from a
- * `TrajectoryMetadata` protobuf blob so standalone `agy --resume` can continue
- * the conversation with native agy tools.
- */
-export function stripAgyTrajectoryBridgeMetadata(buf: Uint8Array): Buffer {
-  return splitAgyTrajectoryBridgeMetadata(buf).cleaned;
 }
 
 export function buildPiToolsTrajectoryMetadataFields(
@@ -1246,66 +1176,32 @@ export function buildPiToolsTrajectoryMetadataFields(
   return Buffer.concat([field1, field4, field7, field10]);
 }
 
-/**
- * Strip bridge workspace fields (9) and nested `pi-tools-*` / bridge metadata
- * in field 17 from a `ConversationSummary` (`raw_summary`) protobuf blob.
- */
-export function stripAgySummaryBridgeMetadata(buf: Uint8Array): Buffer {
-  const source = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
-  const chunks: Buffer[] = [];
-  let offset = 0;
+export const DEFAULT_FULL_SWEEP_THROTTLE_MS = 12 * 60 * 60 * 1000;
 
-  while (offset < source.length) {
-    const fieldStart = offset;
-    const tagInfo = readVarint(source, offset);
-    if (!tagInfo) return source;
-    const tag = tagInfo.value;
-    const fieldNumber = tag >>> 3;
-    const wireType = tag & 0x07;
-    offset = tagInfo.next;
+function antigravityStateDir(homeDirectory: string): string {
+  return homeDirectory === os.homedir()
+    ? piConfigDir("antigravity")
+    : path.join(homeDirectory, ".pi", "agent", "antigravity");
+}
 
-    if (wireType === 0) {
-      const val = readVarint(source, offset);
-      if (!val) return source;
-      offset = val.next;
-      chunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 1) {
-      if (offset + 8 > source.length) return source;
-      offset += 8;
-      chunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 5) {
-      if (offset + 4 > source.length) return source;
-      offset += 4;
-      chunks.push(source.subarray(fieldStart, offset));
-    } else if (wireType === 2) {
-      const lenInfo = readVarint(source, offset);
-      if (!lenInfo || lenInfo.next + lenInfo.value > source.length) return source;
-      const bodyStart = lenInfo.next;
-      const bodyEnd = bodyStart + lenInfo.value;
-      offset = bodyEnd;
-      const body = source.subarray(bodyStart, bodyEnd);
-      if (fieldNumber === 9 && body.includes(BRIDGE_PATH_MARKER)) {
-        continue;
-      }
-      if (fieldNumber === 17) {
-        const cleanedInner = stripAgyTrajectoryBridgeMetadata(body);
-        chunks.push(
-          encodeVarint((17 << 3) | 2),
-          encodeVarint(cleanedInner.length),
-          cleanedInner,
-        );
-        continue;
-      }
-      if (body.includes(PI_TOOLS_AGENT_MARKER)) {
-        continue;
-      }
-      chunks.push(source.subarray(fieldStart, bodyEnd));
-    } else {
-      return source;
-    }
+function fullSweepMarkerPath(homeDirectory: string): string {
+  return path.join(antigravityStateDir(homeDirectory), "last-full-sweep.json");
+}
+
+function writeFullSweepMarkerAtomic(markerPath: string, timestampMs: number, pid: number): void {
+  try {
+    mkdirSync(path.dirname(markerPath), { recursive: true });
+    const tmp = `${markerPath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ lastRunAt: timestampMs, pid }), "utf-8");
+    renameSync(tmp, markerPath);
+  } catch {
+    // Best-effort marker update
   }
+}
 
-  return Buffer.concat(chunks);
+export interface DetachAgyMetadataOptions {
+  skipMetadataJson?: boolean;
+  busyTimeoutMs?: number;
 }
 
 /**
@@ -1313,52 +1209,14 @@ export function stripAgySummaryBridgeMetadata(buf: Uint8Array): Buffer {
  * agy's local conversation database and summary caches. Runs synchronously so it
  * is safe in `session_shutdown`, mode/session switches, and `process.on("exit")`.
  */
-function stripBridgeMetadataFromJsonCache(
-  conversationIds: Iterable<string>,
-  homeDirectory: string,
-): boolean {
-  const metadataPath = agyConversationMetadataPath(homeDirectory);
-  if (!existsSync(metadataPath)) return false;
-  try {
-    const parsed = JSON.parse(readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
-    const conversations = record(parsed.conversations);
-    if (!conversations) return false;
-    let jsonChanged = false;
-    for (const conversationId of conversationIds) {
-      const entry = record(conversations[conversationId]);
-      const summary = record(entry?.summary) ?? entry;
-      if (!summary) continue;
-      if (isPiToolsAgentName(summary.AgentName)) {
-        summary.AgentName = "";
-        jsonChanged = true;
-      }
-      if (Array.isArray(summary.WorkspaceURIs)) {
-        const filtered = summary.WorkspaceURIs.filter(
-          (u): u is string => typeof u === "string" && !isBridgeWorkspaceUri(u),
-        );
-        if (filtered.length !== summary.WorkspaceURIs.length) {
-          summary.WorkspaceURIs = filtered;
-          jsonChanged = true;
-        }
-      }
-    }
-    if (jsonChanged) {
-      writeFileSync(metadataPath, JSON.stringify(parsed), "utf-8");
-      return true;
-    }
-  } catch {
-    // Best-effort
-  }
-  return false;
-}
-
 export function detachAgyConversationBridgeMetadata(
   conversationId: string | undefined,
   homeDirectory = os.homedir(),
-  options?: { skipMetadataJson?: boolean },
+  options?: DetachAgyMetadataOptions,
 ): boolean {
   if (!conversationId || !/^[0-9a-f-]{36}$/i.test(conversationId)) return false;
   const baseDir = path.join(homeDirectory, ".gemini", "antigravity-cli");
+  const busyTimeoutMs = Math.max(0, Math.trunc(options?.busyTimeoutMs ?? 2000));
   let modified = false;
 
   // 1. Strip from conversations/<id>.db (`trajectory_metadata_blob`)
@@ -1367,7 +1225,7 @@ export function detachAgyConversationBridgeMetadata(
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(convDbPath);
-      db.exec("PRAGMA busy_timeout = 2000;");
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
       const row = db
         .prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
         .get() as { data?: Uint8Array } | undefined;
@@ -1399,46 +1257,9 @@ export function detachAgyConversationBridgeMetadata(
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(summariesDbPath);
-      db.exec("PRAGMA busy_timeout = 2000;");
-      const row = db
-        .prepare(
-          "SELECT agent_name, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id = ?",
-        )
-        .get(conversationId) as
-        | { agent_name?: string; workspace_uris?: string; raw_summary?: Uint8Array }
-        | undefined;
-      if (row) {
-        const nextAgentName = isPiToolsAgentName(row.agent_name) ? "" : (row.agent_name ?? "");
-        let nextWorkspaceUris = row.workspace_uris ?? "[]";
-        try {
-          const parsedUris = JSON.parse(nextWorkspaceUris);
-          if (Array.isArray(parsedUris)) {
-            const filtered = parsedUris.filter(
-              (u): u is string => typeof u === "string" && !isBridgeWorkspaceUri(u),
-            );
-            if (filtered.length !== parsedUris.length) {
-              nextWorkspaceUris = JSON.stringify(filtered);
-            }
-          }
-        } catch {
-          // Leave malformed JSON untouched
-        }
-        const currentRaw = row.raw_summary ? Buffer.from(row.raw_summary) : undefined;
-        const nextRaw =
-          currentRaw &&
-          (currentRaw.includes(PI_TOOLS_AGENT_MARKER) || currentRaw.includes(BRIDGE_PATH_MARKER))
-            ? stripAgySummaryBridgeMetadata(currentRaw)
-            : currentRaw;
-        if (
-          nextAgentName !== (row.agent_name ?? "") ||
-          nextWorkspaceUris !== (row.workspace_uris ?? "[]") ||
-          (currentRaw && nextRaw && !nextRaw.equals(currentRaw))
-        ) {
-          db.prepare(
-            "UPDATE conversation_summaries SET agent_name = ?, workspace_uris = ?, raw_summary = ? WHERE conversation_id = ?",
-          ).run(nextAgentName, nextWorkspaceUris, nextRaw ?? null, conversationId);
-          modified = true;
-        }
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      if (stripBridgeMetadataFromSummariesRow(db, conversationId).status === "cleaned") {
+        modified = true;
       }
     } catch {
       // Best-effort
@@ -1554,118 +1375,128 @@ export function prepareAgyConversationBridgeMetadata(
   return detachAgyConversationBridgeMetadata(conversationId, homeDirectory);
 }
 
+export interface BackgroundSweepOptions {
+  throttleMs?: number;
+  busyTimeoutMs?: number;
+  now?: number;
+  /** Optional worker URL override (defaults to plain-JS `lib/sweep-worker.mjs`). */
+  workerUrl?: URL;
+  /** Optional error hook; defaults to logging genuine worker launch/runtime errors. */
+  onError?: (error: string) => void;
+}
+
+export interface BackgroundSweepResult extends SweepPiToolsDetailedResult {
+  error?: string;
+}
+
+const inFlightBackgroundSweeps = new Map<string, Promise<BackgroundSweepResult>>();
+
 /**
- * Clean up any conversations left bound to a dead `pi-tools-<pid>-*` process or
- * a removed `/antigravity/bridges/<instance>` directory so they can be resumed
- * in standalone `agy`.
+ * Run `sweepStalePiToolsConversationsDetailed()` off the TUI main thread inside
+ * a plain-JS ESM `worker_threads` Worker (`lib/sweep-worker.mjs`, compatible
+ * with `node_modules` installs on Node 22/24/26 where TS type-stripping is
+ * disallowed).
+ *
+ * - Returns `undefined` immediately when within the throttle window.
+ * - Advances `last-full-sweep.json` ONLY after the sweep completes with
+ *   `failed === 0` and no worker error so lock contention / crashes retry.
+ * - Calls `worker.unref()` AFTER attaching all listeners so Node never blocks
+ *   process exit waiting on the background sweep.
  */
-export function sweepStalePiToolsConversations(
+export function scheduleBackgroundPiToolsSweep(
   homeDirectory = os.homedir(),
   currentPid = process.pid,
-): number {
-  const summariesDbPath = path.join(
-    homeDirectory,
-    ".gemini",
-    "antigravity-cli",
-    "conversation_summaries.db",
+  options?: BackgroundSweepOptions,
+): Promise<BackgroundSweepResult> | undefined {
+  const throttleMs = Math.max(
+    0,
+    Math.trunc(options?.throttleMs ?? DEFAULT_FULL_SWEEP_THROTTLE_MS),
   );
-  const candidates = new Set<string>();
+  const busyTimeoutMs = Math.max(
+    0,
+    Math.trunc(options?.busyTimeoutMs ?? DEFAULT_SWEEP_BUSY_TIMEOUT_MS),
+  );
+  const now = options?.now ?? Date.now();
+  const markerPath = fullSweepMarkerPath(homeDirectory);
 
-  if (existsSync(summariesDbPath)) {
-    let db: DatabaseSync | undefined;
+  const existing = inFlightBackgroundSweeps.get(homeDirectory);
+  if (existing) return existing;
+
+  if (throttleMs > 0 && existsSync(markerPath)) {
     try {
-      db = new DatabaseSync(summariesDbPath, { readOnly: true });
-      db.exec("PRAGMA busy_timeout = 2000;");
-      const rows = db
-        .prepare(
-          "SELECT conversation_id, agent_name, workspace_uris FROM conversation_summaries WHERE agent_name LIKE 'pi-tools-%' OR workspace_uris LIKE '%/antigravity/bridges/%'",
-        )
-        .all() as Array<{
-        conversation_id?: string;
-        agent_name?: string;
-        workspace_uris?: string;
-      }>;
-      for (const row of rows) {
-        const cid = row.conversation_id;
-        if (!cid) continue;
-        const agentMatch = /^pi-tools-(\d+)-/.exec(row.agent_name ?? "");
-        if (agentMatch) {
-          const ownerPid = Number(agentMatch[1]);
-          if (ownerPid === currentPid || isPidAlive(ownerPid)) {
-            continue;
-          }
-          candidates.add(cid);
-          continue;
-        }
-        if (row.workspace_uris?.includes("/antigravity/bridges/")) {
-          try {
-            const uris = JSON.parse(row.workspace_uris);
-            if (
-              Array.isArray(uris) &&
-              uris.some(
-                (u) =>
-                  typeof u === "string" &&
-                  isBridgeWorkspaceUri(u) &&
-                  !bridgeDirStillExists(u),
-              )
-            ) {
-              candidates.add(cid);
-            }
-          } catch {
-            // Ignore malformed JSON
-          }
-        }
+      const parsed = record(JSON.parse(readFileSync(markerPath, "utf-8")));
+      const lastRunAt = typeof parsed?.lastRunAt === "number" ? parsed.lastRunAt : 0;
+      if (lastRunAt > 0 && now - lastRunAt < throttleMs) {
+        return undefined;
       }
     } catch {
-      // Best-effort
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore
+      // Malformed marker: proceed with sweep and overwrite marker upon success.
+    }
+  }
+
+  const workerUrl = options?.workerUrl ?? new URL("./sweep-worker.mjs", import.meta.url);
+  const reportError =
+    options?.onError ?? ((msg: string) => console.error(`pi-agy: background sweep failed: ${msg}`));
+
+  const promise = new Promise<BackgroundSweepResult>((resolve) => {
+    let settled = false;
+    const finish = (result: BackgroundSweepResult) => {
+      if (settled) return;
+      settled = true;
+      inFlightBackgroundSweeps.delete(homeDirectory);
+      if (!result.error && result.failed === 0) {
+        writeFullSweepMarkerAtomic(markerPath, Date.now(), currentPid);
+      } else if (result.error) {
+        reportError(result.error);
       }
-    }
-  }
-
-  let cleaned = 0;
-  for (const cid of candidates) {
-    if (detachAgyConversationBridgeMetadata(cid, homeDirectory, { skipMetadataJson: true })) {
-      cleaned += 1;
-    }
-  }
-  if (candidates.size > 0) {
-    if (stripBridgeMetadataFromJsonCache(candidates, homeDirectory) && cleaned === 0) {
-      cleaned = 1;
-    }
-  }
-
-  const lastConversationsPath = path.join(
-    homeDirectory,
-    ".gemini",
-    "antigravity-cli",
-    "cache",
-    "last_conversations.json",
-  );
-  if (existsSync(lastConversationsPath)) {
+      resolve(result);
+    };
     try {
-      const parsed = record(JSON.parse(readFileSync(lastConversationsPath, "utf-8")));
-      if (parsed) {
-        let changed = false;
-        for (const workspaceKey of Object.keys(parsed)) {
-          if (isBridgeWorkspaceUri(workspaceKey) && !bridgeDirStillExists(workspaceKey)) {
-            delete parsed[workspaceKey];
-            changed = true;
-          }
-        }
-        if (changed) {
-          writeFileSync(lastConversationsPath, JSON.stringify(parsed, null, 2), "utf-8");
-        }
-      }
-    } catch {
-      // Best-effort
+      const worker = new Worker(workerUrl, {
+        workerData: {
+          homeDirectory,
+          currentPid,
+          busyTimeoutMs,
+        },
+      });
+      worker.once("message", (msg: Partial<BackgroundSweepResult>) => {
+        finish({
+          cleaned: typeof msg?.cleaned === "number" ? msg.cleaned : 0,
+          skippedLive: typeof msg?.skippedLive === "number" ? msg.skippedLive : 0,
+          failed: typeof msg?.failed === "number" ? msg.failed : 0,
+          ...(typeof msg?.error === "string" && msg.error ? { error: msg.error } : {}),
+        });
+      });
+      worker.once("error", (err) => {
+        finish({
+          cleaned: 0,
+          skippedLive: 0,
+          failed: 1,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      worker.once("exit", (code) => {
+        finish({
+          cleaned: 0,
+          skippedLive: 0,
+          failed: code === 0 ? 0 : 1,
+          ...(code !== 0 ? { error: `sweep worker exited with code ${code}` } : {}),
+        });
+      });
+      // Register ALL listeners BEFORE unref(): attaching a "message" listener
+      // re-refs the worker's MessagePort in Node 22/24/26.
+      worker.unref();
+    } catch (error) {
+      finish({
+        cleaned: 0,
+        skippedLive: 0,
+        failed: 1,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-  }
+  });
 
-  return cleaned;
+  inFlightBackgroundSweeps.set(homeDirectory, promise);
+  return promise;
 }
 
