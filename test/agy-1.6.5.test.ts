@@ -32,8 +32,8 @@ function makeFtypBox(majorBrand: string, compatibleBrands: string[] = []): Buffe
   return buf;
 }
 
-test("agy 1.6.5: RECOMMENDED_AGY_VERSION is 1.6.5", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.5");
+test("agy 1.6.5: RECOMMENDED_AGY_VERSION is 1.6.6", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.6");
 });
 
 test("agy 1.6.4: sanitizeBridgeInputSchema prunes invalid required/null properties while preserving composed and open schemas", async (t) => {

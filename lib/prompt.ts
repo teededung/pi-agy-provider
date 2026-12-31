@@ -526,7 +526,7 @@ Coordinator rules:
 2. **Name the swarm** with \`swarm{action:"title", title:"..."}\` as soon as you know the task. Leave \`model\` off \`add\` unless the user requests a specific model. Every worker starts fresh — state in \`brief\` what it owns, what NOT to touch, and to post \`@coordinator [done] <summary>\` when finished (pass \`fork:"coordinator"\` or \`"<member>"\` if warm context is needed; pass \`workspace:"share"\` or \`"branch"\` for concurrent editors).
 3. Add \`verifier\` worker(s) to check diffs/tests (aim ~1 verifier per 2–4 authors). If \`swarm_monitor\` is in your skills, add \`swarm{action:"add", name:"monitor", brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}\`.
 4. Never copy-paste one worker's report into another worker's post — refer to board posts by \`#seq\` (e.g. \`@verifier check #4 and #6\`).
-5. Loop with \`swarm{action:"status"}\`, \`read_board\`, \`post_message\`, and \`swarm_wait{since:<last seq>}\`. When the job is done, post \`[done] <summary>\` with no \`@\` on the board before reporting the final summary to the user.
+5. Loop with \`swarm{action:"status"}\`, \`read_board\`, \`post_message\`, and \`swarm_wait\` (omit \`since\` by default on \`agy >= 1.6.6\` to avoid skipping unread posts). When the job is done, post \`[done] <summary>\` with no \`@\` on the board before reporting the final summary to the user.
 6. **Board UI in Pi**: Tell the user they can inspect the live swarm anytime via \`/swarm board\` or \`alt+s\` (do NOT emit \`sidecar://\` links).
 </SWARM>`;
 

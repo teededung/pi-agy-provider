@@ -8,8 +8,8 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes headless usage/models/agents, HEIC/HEIF prompt images, strict MCP schema validation, ACP error-step/logout/thinking fixes, 16x parallel read-only tools, multimodal read_file, and HTTP MCP through agy 1.6.5. */
-export const RECOMMENDED_AGY_VERSION = "1.6.5";
+/** Soft target: includes headless usage/models/agents, HEIC/HEIF prompt images, strict MCP schema validation, symlinked ACP workspaces, optional swarm_wait since, ACP error-step/logout/thinking fixes, 16x parallel read-only tools, multimodal read_file, and HTTP MCP through agy 1.6.6. */
+export const RECOMMENDED_AGY_VERSION = "1.6.6";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";

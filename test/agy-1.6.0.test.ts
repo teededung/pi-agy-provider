@@ -5,8 +5,8 @@ import { RECOMMENDED_AGY_VERSION } from "../lib/agy-diagnostics.ts";
 import { AgyPiBridge, selectBridgedTools } from "../lib/bridge.ts";
 import { classifyAgyErrorMessage, normalizeImageMimeType } from "../src/provider.ts";
 
-test("agy 1.6.0: RECOMMENDED_AGY_VERSION is 1.6.5", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.5");
+test("agy 1.6.0: RECOMMENDED_AGY_VERSION is 1.6.6", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.6");
 });
 
 test("agy 1.6.0: AgyPiBridge emits readOnlyHint annotations for read-only Pi tools and sorts tools/list deterministically", async (t) => {

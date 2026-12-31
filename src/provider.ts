@@ -36,6 +36,7 @@ import {
 import type { AgyEffort, AgyPromptImage, AgyPromptMedia } from "../lib/agy-client.ts";
 import {
   boundCompactionSummaryFileLists,
+  cleanAgyCheckpointSummary,
   extractAgyCompactionEntrySummary,
   formatAgyStallSummary,
   isAgyCompactionBranchEntry,
@@ -899,6 +900,144 @@ function countsAsContextMessage(entry: unknown): boolean {
   return false;
 }
 
+const COMPACTION_SUMMARY_MESSAGE_PREFIX =
+  "The conversation history before this point was compacted into the following summary:\n\n<summary>";
+
+function extractFirstMessageText(message: unknown): string {
+  if (!message || typeof message !== "object") return "";
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "text" &&
+      typeof (part as { text?: unknown }).text === "string"
+    ) {
+      const trimmed = (part as { text: string }).text.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return "";
+}
+
+function extractFirstToolCallName(message: unknown): string | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const content = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return undefined;
+  for (const part of content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "toolCall" &&
+      typeof (part as { name?: unknown }).name === "string"
+    ) {
+      return (part as { name: string }).name;
+    }
+  }
+  return undefined;
+}
+
+function messagesMatchStructurally(candidate: unknown, target: unknown): boolean {
+  if (candidate === target) return true;
+  if (!candidate || typeof candidate !== "object" || !target || typeof target !== "object") {
+    return false;
+  }
+  const candRec = candidate as {
+    role?: unknown;
+    timestamp?: unknown;
+    toolName?: unknown;
+    toolCallId?: unknown;
+  };
+  const targRec = target as {
+    role?: unknown;
+    timestamp?: unknown;
+    toolName?: unknown;
+    toolCallId?: unknown;
+  };
+  if (candRec.role !== targRec.role) return false;
+  if (
+    typeof targRec.timestamp !== "number" ||
+    !Number.isFinite(targRec.timestamp) ||
+    candRec.timestamp !== targRec.timestamp
+  ) {
+    return false;
+  }
+  if (targRec.role === "toolResult") {
+    if (typeof targRec.toolCallId === "string" && candRec.toolCallId === targRec.toolCallId) {
+      return true;
+    }
+    return typeof targRec.toolName === "string" && candRec.toolName === targRec.toolName;
+  }
+  const targText = extractFirstMessageText(target);
+  const candText = extractFirstMessageText(candidate);
+  if (targText || candText) {
+    return targText === candText;
+  }
+  const targTool = extractFirstToolCallName(target);
+  const candTool = extractFirstToolCallName(candidate);
+  return targTool === candTool;
+}
+
+function findMatchingPriorMessageIndex(
+  priorMessages: TranscriptContext["messages"],
+  targetMessage: unknown,
+  fromEnd = false,
+): number {
+  const refIdx = priorMessages.indexOf(targetMessage as TranscriptContext["messages"][number]);
+  if (refIdx >= 0) return refIdx;
+  if (fromEnd) {
+    for (let i = priorMessages.length - 1; i >= 0; i--) {
+      if (messagesMatchStructurally(priorMessages[i], targetMessage)) return i;
+    }
+  } else {
+    for (let i = 0; i < priorMessages.length; i++) {
+      if (messagesMatchStructurally(priorMessages[i], targetMessage)) return i;
+    }
+  }
+  return -1;
+}
+
+function computeProjectedPreCompactionCount(
+  branch: readonly unknown[],
+  lastNativeCompactionIdx: number,
+  effectiveAgyCompactionIdx: number,
+): number {
+  if (lastNativeCompactionIdx < 0) {
+    let count = 0;
+    for (let i = 0; i < effectiveAgyCompactionIdx; i++) {
+      if (countsAsContextMessage(branch[i])) count += 1;
+    }
+    return count;
+  }
+  const nativeCompaction = branch[lastNativeCompactionIdx] as {
+    firstKeptEntryId?: unknown;
+    systemMessage?: unknown;
+  };
+  let count = 1;
+  const firstKeptId =
+    typeof nativeCompaction?.firstKeptEntryId === "string"
+      ? nativeCompaction.firstKeptEntryId
+      : undefined;
+  if (firstKeptId) {
+    let foundFirstKept = false;
+    for (let i = 0; i < lastNativeCompactionIdx; i++) {
+      const entry = branch[i] as { id?: unknown } | undefined;
+      if (entry && typeof entry === "object" && entry.id === firstKeptId) {
+        foundFirstKept = true;
+      }
+      if (foundFirstKept && countsAsContextMessage(entry)) {
+        count += 1;
+      }
+    }
+  }
+  for (let i = lastNativeCompactionIdx + 1; i < effectiveAgyCompactionIdx; i++) {
+    if (countsAsContextMessage(branch[i])) count += 1;
+  }
+  return count;
+}
+
 function sliceMessagesAfterCompaction(
   priorMessages: TranscriptContext["messages"],
   branch?: readonly unknown[],
@@ -940,35 +1079,57 @@ function sliceMessagesAfterCompaction(
     };
   }
 
+  // Idempotence guard: if priorMessages was already pre-scoped to this exact
+  // pi-agy-compaction summary (e.g. buildScopedBtwContextMessages), do not slice again.
+  if (summary) {
+    const firstNonSystem = priorMessages.find((m) => m.role !== "system");
+    const firstText = extractFirstMessageText(firstNonSystem);
+    const cleanedProbe = cleanAgyCheckpointSummary(summary).slice(0, 120);
+    if (
+      cleanedProbe &&
+      firstText.startsWith(COMPACTION_SUMMARY_MESSAGE_PREFIX) &&
+      firstText.includes(cleanedProbe)
+    ) {
+      return { messages: priorMessages, compacted: false };
+    }
+  }
+
   let firstPostCompactionIdx = -1;
-  let matchedByRef = false;
+  let matchedByBoundary = false;
   for (let i = effectiveAgyCompactionIdx + 1; i < branch.length; i++) {
     const entry = branch[i];
     if (!isBranchMessageEntry(entry)) continue;
-    const idx = priorMessages.indexOf(entry.message as TranscriptContext["messages"][number]);
+    const idx = findMatchingPriorMessageIndex(priorMessages, entry.message, false);
     if (idx >= 0) {
       firstPostCompactionIdx = idx;
-      matchedByRef = true;
+      matchedByBoundary = true;
       break;
     }
   }
-  if (!matchedByRef) {
+  if (!matchedByBoundary) {
     for (let i = effectiveAgyCompactionIdx - 1; i >= 0; i--) {
       const entry = branch[i];
       if (!isBranchMessageEntry(entry)) continue;
-      const idx = priorMessages.indexOf(entry.message as TranscriptContext["messages"][number]);
+      const idx = findMatchingPriorMessageIndex(priorMessages, entry.message, true);
       if (idx >= 0) {
         firstPostCompactionIdx = idx + 1;
-        matchedByRef = true;
+        matchedByBoundary = true;
         break;
       }
     }
   }
-  if (!matchedByRef) {
-    const startBranchIdx = lastNativeCompactionIdx >= 0 ? lastNativeCompactionIdx : 0;
-    let preCompactionCount = 0;
-    for (let i = startBranchIdx; i < effectiveAgyCompactionIdx; i++) {
-      if (countsAsContextMessage(branch[i])) preCompactionCount += 1;
+  if (!matchedByBoundary) {
+    const preCompactionCount = computeProjectedPreCompactionCount(
+      branch,
+      lastNativeCompactionIdx,
+      effectiveAgyCompactionIdx,
+    );
+    let totalNonSystem = 0;
+    for (const msg of priorMessages) {
+      if (msg.role !== "system") totalNonSystem += 1;
+    }
+    if (totalNonSystem < preCompactionCount) {
+      return { messages: priorMessages, compacted: false };
     }
     let nonSystemSeen = 0;
     firstPostCompactionIdx = priorMessages.length;
@@ -1332,7 +1493,7 @@ const AGY_QUOTA_EXHAUSTION_PATTERN =
   /\b(?:Individual quota reached|third-party quota reached|Usage Limit Reached|Quota limit reached|Out of AI credits|NON_RETRYABLE_QUOTA_EXCEEDED|quota exceeded|insufficient_quota|weekly quota|5-hour limit|quota exhausted)\b/i;
 
 const AGY_AUTH_ERROR_PATTERN =
-  /\b(?:unauthenticated|authentication required|not logged in|invalid_grant|token expired|login required|unauthorized)\b|\b(?:http|status|code)\s*401\b/i;
+  /\b(?:unauthenticated|authentication required|not logged in|not signed in|sign[- ]in required|invalid_grant|token expired|login required|unauthorized)\b|\brun\s+\S+\s+login\b|\b(?:http|status|code)\s*401\b/i;
 
 export interface ClassifyAgyErrorOptions {
   /** Optional available `google-ai-ultra/<id>` model to suggest when Antigravity quota runs out. */
@@ -2037,7 +2198,11 @@ export function streamAntigravity(
             historyBootstrap:
               summaryRequest || sideSummaryRequest
                 ? undefined
-                : piHistoryBootstrap(context, effectiveTurnPrompt.length, getBranch?.()),
+                : piHistoryBootstrap(
+                    context,
+                    effectiveTurnPrompt.length,
+                    isolatedRequest ? undefined : getBranch?.(),
+                  ),
             bootstrapSuffix: isolatedRequest ? undefined : getBootstrapSuffix?.(),
             modelId: effectiveModelId,
             effort,

@@ -34,8 +34,8 @@ const TEST_MODEL = {
   maxTokens: 64_000,
 } as unknown as Model<string>;
 
-test("agy 1.6.3: RECOMMENDED_AGY_VERSION is 1.6.5", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.5");
+test("agy 1.6.3: RECOMMENDED_AGY_VERSION is 1.6.6", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.6");
 });
 
 test("agy 1.6.2-1.6.3: AgyPiBridge.isReadOnlyTool identifies parallel-safe read-only tools and AgyTurnController batches parallel bridge_calls while preserving deferred events", async () => {

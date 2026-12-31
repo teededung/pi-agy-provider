@@ -138,8 +138,8 @@ rl.on("line", (line) => {
 `;
 }
 
-test("agy 1.5.30: RECOMMENDED_AGY_VERSION is 1.6.5", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.5");
+test("agy 1.5.30: RECOMMENDED_AGY_VERSION is 1.6.6", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.6");
 });
 
 test("agy 1.5.29-1.5.30: usage parser, disk cache, formatter, and UI support count-based remaining_amount and informational-only groups", async (t) => {

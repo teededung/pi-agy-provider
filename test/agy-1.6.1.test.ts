@@ -25,8 +25,8 @@ const mockTheme = {
   bold: (text: string) => `<b>${text}</b>`,
 } as unknown as Parameters<typeof formatAgyCall>[2];
 
-test("agy 1.6.1: RECOMMENDED_AGY_VERSION is 1.6.5", () => {
-  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.5");
+test("agy 1.6.1: RECOMMENDED_AGY_VERSION is 1.6.6", () => {
+  assert.equal(RECOMMENDED_AGY_VERSION, "1.6.6");
 });
 
 test("agy 1.6.1: mapAgyToolToNative keeps multimodal read_file extensions on agy replay instead of Pi text read", () => {
