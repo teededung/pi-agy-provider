@@ -21,7 +21,7 @@ import {
   type SweepPiToolsOptions,
 } from "./pi-tools-sweep.mjs";
 import { PI_TOOLS_AGENT_DESCRIPTION } from "./prompt.ts";
-import { EAGER_PI_BRIDGE_TOOLS, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
+import { getEagerPiBridgeTools, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
 import { removeIdsFromSummaryProto } from "./storage-hygiene.ts";
 import { collectSwarmMemberConversationIds } from "./swarm.ts";
 
@@ -1098,9 +1098,142 @@ function pbBytesField(fieldNumber: number, payload: string | Uint8Array): Buffer
   return Buffer.concat([encodeVarint((fieldNumber << 3) | 2), encodeVarint(bytes.length), bytes]);
 }
 
+function readPbFields(
+  buf: Buffer,
+): Array<{ fieldNumber: number; wireType: number; bytes?: Buffer; varint?: number }> | undefined {
+  const fields: Array<{ fieldNumber: number; wireType: number; bytes?: Buffer; varint?: number }> = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const tagInfo = readVarint(buf, offset);
+    if (!tagInfo) return undefined;
+    const fieldNumber = tagInfo.value >>> 3;
+    const wireType = tagInfo.value & 0x07;
+    offset = tagInfo.next;
+    if (wireType === 0) {
+      const val = readVarint(buf, offset);
+      if (!val) return undefined;
+      offset = val.next;
+      fields.push({ fieldNumber, wireType, varint: val.value });
+    } else if (wireType === 1) {
+      if (offset + 8 > buf.length) return undefined;
+      offset += 8;
+      fields.push({ fieldNumber, wireType });
+    } else if (wireType === 5) {
+      if (offset + 4 > buf.length) return undefined;
+      offset += 4;
+      fields.push({ fieldNumber, wireType });
+    } else if (wireType === 2) {
+      const lenInfo = readVarint(buf, offset);
+      if (!lenInfo || lenInfo.next + lenInfo.value > buf.length) return undefined;
+      const bytes = buf.subarray(lenInfo.next, lenInfo.next + lenInfo.value);
+      offset = lenInfo.next + lenInfo.value;
+      fields.push({ fieldNumber, wireType, bytes });
+    } else {
+      return undefined;
+    }
+  }
+  return fields;
+}
+
+function extractMcpServerEagerToolsFromTrajectoryFields(fields: Buffer): Set<string>[] | undefined {
+  const topLevel = readPbFields(fields);
+  if (!topLevel) return undefined;
+  const f18Bodies: Buffer[] = [];
+  for (const field of topLevel) {
+    if (field.wireType !== 2 || !field.bytes) continue;
+    if (field.fieldNumber === 4) {
+      const f4 = readPbFields(field.bytes);
+      if (!f4) return undefined;
+      for (const inner of f4) {
+        if (inner.fieldNumber !== 7 || inner.wireType !== 2 || !inner.bytes) continue;
+        const f7 = readPbFields(inner.bytes);
+        if (!f7) return undefined;
+        for (const maybe18 of f7) {
+          if (maybe18.fieldNumber === 18 && maybe18.wireType === 2 && maybe18.bytes) {
+            f18Bodies.push(maybe18.bytes);
+          }
+        }
+      }
+    } else if (field.fieldNumber === 10) {
+      const f10 = readPbFields(field.bytes);
+      if (!f10) return undefined;
+      for (const inner of f10) {
+        if (inner.fieldNumber === 18 && inner.wireType === 2 && inner.bytes) {
+          f18Bodies.push(inner.bytes);
+        }
+      }
+    }
+  }
+
+  const serverEagerSets: Set<string>[] = [];
+  for (const f18Body of f18Bodies) {
+    const f18 = readPbFields(f18Body);
+    if (!f18) return undefined;
+    for (const part of f18) {
+      if (part.fieldNumber !== 4 || part.wireType !== 2 || !part.bytes) continue;
+      const f4 = readPbFields(part.bytes);
+      if (!f4) return undefined;
+      for (const serverEntry of f4) {
+        if (serverEntry.fieldNumber !== 3 || serverEntry.wireType !== 2 || !serverEntry.bytes) {
+          continue;
+        }
+        const entryFields = readPbFields(serverEntry.bytes);
+        if (!entryFields) return undefined;
+        for (const spec of entryFields) {
+          if (spec.fieldNumber !== 2 || spec.wireType !== 2 || !spec.bytes) continue;
+          const specFields = readPbFields(spec.bytes);
+          if (!specFields) return undefined;
+          const eagerSet = new Set<string>();
+          for (const item of specFields) {
+            if (item.fieldNumber !== 14 || item.wireType !== 2 || !item.bytes) continue;
+            const toolFields = readPbFields(item.bytes);
+            if (!toolFields) return undefined;
+            let toolName: string | undefined;
+            let isEager = false;
+            for (const tf of toolFields) {
+              if (tf.fieldNumber === 1 && tf.wireType === 2 && tf.bytes) {
+                toolName = tf.bytes.toString("utf-8");
+              } else if (tf.fieldNumber === 2 && tf.wireType === 2 && tf.bytes) {
+                const cfgFields = readPbFields(tf.bytes);
+                if (!cfgFields) return undefined;
+                if (cfgFields.some((cf) => cf.fieldNumber === 2 && cf.varint === 1)) {
+                  isEager = true;
+                }
+              }
+            }
+            if (toolName && isEager) {
+              eagerSet.add(toolName);
+            }
+          }
+          serverEagerSets.push(eagerSet);
+        }
+      }
+    }
+  }
+  return serverEagerSets;
+}
+
+function cachedTrajectoryFieldsMatchEagerBridgeTools(
+  fields: Buffer,
+  expectedEagerTools: readonly string[],
+): boolean {
+  const serverEagerSets = extractMcpServerEagerToolsFromTrajectoryFields(fields);
+  if (!serverEagerSets) return false;
+  if (serverEagerSets.length === 0) return true;
+  const expectedSet = new Set(expectedEagerTools);
+  return serverEagerSets.every((serverSet) => {
+    if (serverSet.size !== expectedSet.size) return false;
+    for (const toolName of expectedSet) {
+      if (!serverSet.has(toolName)) return false;
+    }
+    return true;
+  });
+}
+
 export function buildPiToolsTrajectoryMetadataFields(
   agentName: string,
   mcpDirectory?: string,
+  eagerBridgeTools: readonly string[] = getEagerPiBridgeTools(),
 ): Buffer {
   const effectiveDir = mcpDirectory ?? path.join(piConfigDir("antigravity"), "bridges", "default");
   const bridgeUri = pathToFileURL(effectiveDir).href;
@@ -1180,7 +1313,7 @@ export function buildPiToolsTrajectoryMetadataFields(
     const headerFields = Object.entries(server.headers ?? {}).map(([key, val]) =>
       pbBytesField(9, Buffer.concat([pbBytesField(1, key), pbBytesField(2, String(val))])),
     );
-    const toolConfigFields = EAGER_PI_BRIDGE_TOOLS.map((toolName) =>
+    const toolConfigFields = eagerBridgeTools.map((toolName) =>
       pbBytesField(
         14,
         Buffer.concat([pbBytesField(1, toolName), pbBytesField(2, pbVarintField(2, 1))]),
@@ -1393,12 +1526,14 @@ export function attachAgyConversationBridgeMetadata(
     const bridgeMarker = mcpDirectory
       ? Buffer.from(pathToFileURL(mcpDirectory).href, "utf-8")
       : undefined;
+    const expectedEagerTools = getEagerPiBridgeTools();
     const fieldsToAttach =
       cached &&
       cached.includes(agentMarker) &&
-      (!bridgeMarker || cached.includes(bridgeMarker))
+      (!bridgeMarker || cached.includes(bridgeMarker)) &&
+      cachedTrajectoryFieldsMatchEagerBridgeTools(cached, expectedEagerTools)
         ? cached
-        : buildPiToolsTrajectoryMetadataFields(agentName, mcpDirectory);
+        : buildPiToolsTrajectoryMetadataFields(agentName, mcpDirectory, expectedEagerTools);
     rememberDetachedBridgeFields(conversationId, fieldsToAttach);
 
     const next = Buffer.concat([cleaned, fieldsToAttach]);

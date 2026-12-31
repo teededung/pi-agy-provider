@@ -1551,7 +1551,11 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       ui?.notify(warning, "warning"),
     );
     if (wasRegistered && registered) {
+      await bridge.refreshEagerTools();
       bridge.refreshTools();
+      if (bridge.url) {
+        await mcpConfig.write(bridge.url, bridgeToken);
+      }
     }
     if (mode === "pi") {
       const url = bridge.url;
@@ -1567,6 +1571,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           { serverName: bridge.serverName, url, token: bridgeToken },
           { includeUpdateSteps },
         );
+      } else {
+        await piToolsAgent.prepare({ serverName: bridge.serverName, url, token: bridgeToken });
       }
     }
   }

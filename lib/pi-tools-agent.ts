@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFileSync, rmSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { PI_TOOLS_AGENT_DESCRIPTION, piToolsAgentPrompt } from "./prompt.ts";
 
 /** Core Pi tools marked eager so agy registers them as direct native tool declarations without lazy schema reads. */
@@ -55,6 +56,245 @@ export const EAGER_PI_BRIDGE_TOOLS_CONFIG: Record<string, { eager: true }> = Obj
   EAGER_PI_BRIDGE_TOOLS.map((toolName) => [toolName, { eager: true as const }]),
 );
 
+const BRIDGE_TOOL_PREFIX = "pi__";
+
+function resolvePiAgentDir(env: NodeJS.ProcessEnv): string {
+  const raw = env.PI_CODING_AGENT_DIR?.trim();
+  if (!raw) return path.join(homedir(), ".pi", "agent");
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    return path.join(homedir(), raw.slice(2));
+  }
+  return raw;
+}
+
+export function resolvePiAgentSettingsFile(env?: NodeJS.ProcessEnv): string {
+  if (env !== undefined) {
+    return path.join(resolvePiAgentDir(env), "settings.json");
+  }
+  return path.join(getAgentDir(), "settings.json");
+}
+
+function normalizeEagerBridgeToolName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const bare = trimmed.startsWith(BRIDGE_TOOL_PREFIX)
+    ? trimmed.slice(BRIDGE_TOOL_PREFIX.length).trim()
+    : trimmed;
+  if (!bare) return undefined;
+  return `${BRIDGE_TOOL_PREFIX}${bare}`;
+}
+
+function parseConfiguredEagerBridgeToolsFromSettingsText(text: string): string[] {
+  const parsed: unknown = JSON.parse(text.replace(/^\uFEFF/, ""));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const antigravity = (parsed as Record<string, unknown>).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return [];
+  const rawList = (antigravity as Record<string, unknown>).eagerBridgeTools;
+  if (!Array.isArray(rawList)) return [];
+  const out: string[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeEagerBridgeToolName(item);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+interface CachedSettingsEagerTools {
+  settingsFile: string;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  tools: readonly string[];
+}
+
+let cachedSettingsEagerTools: CachedSettingsEagerTools | undefined;
+let eagerSettingsDiskReadCount = 0;
+
+/** Test diagnostics counter for verifying stat-cached `settings.json` reads off hot paths. */
+export function getEagerSettingsDiskReadCount(): number {
+  return eagerSettingsDiskReadCount;
+}
+
+function matchesSettingsStatCache(
+  cache: CachedSettingsEagerTools | undefined,
+  settingsFile: string,
+  st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+): cache is CachedSettingsEagerTools {
+  return Boolean(
+    cache &&
+      cache.settingsFile === settingsFile &&
+      cache.ino === st.ino &&
+      cache.size === st.size &&
+      cache.mtimeNs === st.mtimeNs &&
+      cache.ctimeNs === st.ctimeNs,
+  );
+}
+
+export function readConfiguredEagerBridgeToolsFromSettings(settingsFile: string): string[] {
+  let st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint };
+  try {
+    st = statSync(settingsFile, { bigint: true });
+  } catch {
+    if (cachedSettingsEagerTools?.settingsFile === settingsFile) {
+      cachedSettingsEagerTools = undefined;
+    }
+    return [];
+  }
+  if (matchesSettingsStatCache(cachedSettingsEagerTools, settingsFile, st)) {
+    return [...cachedSettingsEagerTools.tools];
+  }
+  try {
+    eagerSettingsDiskReadCount += 1;
+    const tools = parseConfiguredEagerBridgeToolsFromSettingsText(
+      readFileSync(settingsFile, "utf8"),
+    );
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools,
+    };
+    return [...tools];
+  } catch {
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools: [],
+    };
+    return [];
+  }
+}
+
+export async function readConfiguredEagerBridgeToolsFromSettingsAsync(
+  settingsFile: string,
+): Promise<string[]> {
+  let st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint };
+  try {
+    st = await stat(settingsFile, { bigint: true });
+  } catch {
+    if (cachedSettingsEagerTools?.settingsFile === settingsFile) {
+      cachedSettingsEagerTools = undefined;
+    }
+    return [];
+  }
+  if (matchesSettingsStatCache(cachedSettingsEagerTools, settingsFile, st)) {
+    return [...cachedSettingsEagerTools.tools];
+  }
+  try {
+    eagerSettingsDiskReadCount += 1;
+    const tools = parseConfiguredEagerBridgeToolsFromSettingsText(
+      await readFile(settingsFile, "utf8"),
+    );
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools,
+    };
+    return [...tools];
+  } catch {
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools: [],
+    };
+    return [];
+  }
+}
+
+function parseEagerBridgeToolsEnv(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\s]+/)) {
+    const normalized = normalizeEagerBridgeToolName(part);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+/** Combine default eager Pi bridge tools with normalized settings and env overrides. */
+export function mergeEagerPiBridgeTools(
+  settingsTools: readonly string[],
+  envRaw: string | undefined,
+): string[] {
+  const seen = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
+  const result: string[] = [...EAGER_PI_BRIDGE_TOOLS];
+  const extras = [...settingsTools, ...parseEagerBridgeToolsEnv(envRaw)];
+  for (const toolName of extras) {
+    if (seen.has(toolName)) continue;
+    seen.add(toolName);
+    result.push(toolName);
+  }
+  return result;
+}
+
+export interface EagerPiBridgeToolsOptions {
+  env?: NodeJS.ProcessEnv;
+  settingsFile?: string;
+}
+
+/**
+ * Resolve the effective eager Pi bridge tool list: default `EAGER_PI_BRIDGE_TOOLS`
+ * plus any additional tools configured in `~/.pi/agent/settings.json`
+ * (`antigravity.eagerBridgeTools`) and `PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS`.
+ * Both bare names (`ctx_reduce`) and prefixed names (`pi__ctx_reduce`) are
+ * accepted and normalized to `pi__<name>` with duplicates removed.
+ */
+export function getEagerPiBridgeTools(options?: EagerPiBridgeToolsOptions): string[] {
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(options?.env);
+  const env = options?.env ?? process.env;
+  return mergeEagerPiBridgeTools(
+    readConfiguredEagerBridgeToolsFromSettings(settingsFile),
+    env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
+  );
+}
+
+/** Asynchronous variant of `getEagerPiBridgeTools()` using non-blocking `settings.json` I/O. */
+export async function getEagerPiBridgeToolsAsync(
+  options?: EagerPiBridgeToolsOptions,
+): Promise<string[]> {
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(options?.env);
+  const env = options?.env ?? process.env;
+  return mergeEagerPiBridgeTools(
+    await readConfiguredEagerBridgeToolsFromSettingsAsync(settingsFile),
+    env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
+  );
+}
+
+/** Map `getEagerPiBridgeTools()` to the `{ [toolName]: { eager: true } }` config object. */
+export function getEagerPiBridgeToolsConfig(
+  options?: EagerPiBridgeToolsOptions,
+): Record<string, { eager: true }> {
+  return Object.fromEntries(
+    getEagerPiBridgeTools(options).map((toolName) => [toolName, { eager: true as const }]),
+  );
+}
+
+/** Asynchronous variant of `getEagerPiBridgeToolsConfig()`. */
+export async function getEagerPiBridgeToolsConfigAsync(
+  options?: EagerPiBridgeToolsOptions,
+): Promise<Record<string, { eager: true }>> {
+  return Object.fromEntries(
+    (await getEagerPiBridgeToolsAsync(options)).map((toolName) => [
+      toolName,
+      { eager: true as const },
+    ]),
+  );
+}
+
 export interface PiToolsAgentBridge {
   serverName: string;
   url: string;
@@ -71,6 +311,7 @@ export function createPiToolsAgent(
   const acpDirectory = acpAgentRoot ? path.join(acpAgentRoot, name) : undefined;
   let prepared = false;
   let preparedSignature: string | undefined;
+  let lastIncludeUpdateSteps = false;
 
   return {
     name,
@@ -79,8 +320,12 @@ export function createPiToolsAgent(
       bridge: PiToolsAgentBridge,
       options?: { includeUpdateSteps?: boolean },
     ): Promise<void> {
-      const includeUpdateSteps = Boolean(options?.includeUpdateSteps);
-      const nextSignature = `${bridge.serverName}\0${bridge.url}\0${bridge.token}\0${includeUpdateSteps ? "1" : "0"}`;
+      const includeUpdateSteps =
+        options?.includeUpdateSteps !== undefined
+          ? Boolean(options.includeUpdateSteps)
+          : lastIncludeUpdateSteps;
+      const eagerToolsConfig = await getEagerPiBridgeToolsConfigAsync();
+      const nextSignature = `${bridge.serverName}\0${bridge.url}\0${bridge.token}\0${includeUpdateSteps ? "1" : "0"}\0${Object.keys(eagerToolsConfig).join(",")}`;
       if (prepared && preparedSignature === nextSignature) return;
       prepared = false;
       preparedSignature = undefined;
@@ -91,7 +336,7 @@ export function createPiToolsAgent(
         subagent: false,
         inheritCustomizations: false,
         excludeDefaultComponents: true,
-        tools: piToolsAgentNativeTools(options?.includeUpdateSteps),
+        tools: piToolsAgentNativeTools(includeUpdateSteps),
       };
       const legacyDefinition = {
         ...baseDefinition,
@@ -101,7 +346,7 @@ export function createPiToolsAgent(
             url: bridge.url,
             serverUrl: bridge.url,
             headers: { "x-pi-bridge-token": bridge.token },
-            tools: EAGER_PI_BRIDGE_TOOLS_CONFIG,
+            tools: eagerToolsConfig,
           },
         ],
       };
@@ -139,6 +384,7 @@ ${promptBody}
       }
       prepared = true;
       preparedSignature = nextSignature;
+      lastIncludeUpdateSteps = includeUpdateSteps;
     },
     async remove(): Promise<void> {
       prepared = false;

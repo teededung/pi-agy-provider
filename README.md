@@ -80,7 +80,8 @@ Saved settings live in `~/.pi/agent/settings.json`:
   "antigravity": {
     "toolMode": "pi",
     "driver": "acp",
-    "footer": "on"
+    "footer": "on",
+    "eagerBridgeTools": ["ctx_reduce"]
   },
   "pi-agy": {
     "turnTimeoutMs": 600000,
@@ -95,6 +96,7 @@ Saved settings live in `~/.pi/agent/settings.json`:
 | `--agy-footer on\|off` / `PI_ANTIGRAVITY_FOOTER` | `on` | Toggle the 2-row context & quota footer |
 | `PI_ANTIGRAVITY_DRIVER` | `acp` | Override driver mode (`acp`, `stream-json`, or `0`/`one-shot`) |
 | `PI_ANTIGRAVITY_PI_TOOL_BRIDGE=0` | enabled | Disable the local MCP/skills bridge |
+| `PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS` | built-in core tools | Comma/space-separated extra Pi tool names to mark eager on the bridge (appended to defaults; accepts `foo` or `pi__foo`, also configurable via `antigravity.eagerBridgeTools` in `settings.json`) |
 | `PI_ANTIGRAVITY_AGENT=<name>` | none | Custom `agy` agent name (native tool mode only) |
 | `PI_ANTIGRAVITY_MODE=plan\|accept-edits\|auto` | none | Explicit `agy` execution mode |
 | `PI_ANTIGRAVITY_HIDDEN_MODELS` | `gemini-3.6, gemini-3.7, gpt-oss` | Comma/space-separated model IDs or prefixes to hide (`""` shows all) |

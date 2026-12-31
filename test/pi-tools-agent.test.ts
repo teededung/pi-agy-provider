@@ -39,6 +39,7 @@ import {
   createPiToolsAgent,
   EAGER_PI_BRIDGE_TOOLS_CONFIG,
   ensureReadOnlyAgyAgent,
+  getEagerPiBridgeToolsConfig,
   isSchemaReadOnlyAgyAgent,
   PI_NO_TOOLS_AGENT_NAME,
   PI_READ_ONLY_AGENT_NAME,
@@ -210,7 +211,7 @@ test("Pi tool agent scopes MCP to its bridge and removes only its own configurat
       url: bridge.url,
       serverUrl: bridge.url,
       headers: { "x-pi-bridge-token": bridge.token },
-      tools: EAGER_PI_BRIDGE_TOOLS_CONFIG,
+      tools: getEagerPiBridgeToolsConfig(),
     },
   ]);
   assert.equal(

@@ -25,6 +25,8 @@ const FINGERPRINT_REL_FILES = [
   "./bridge.ts",
   "./bridge-lifecycle.ts",
   "./conversation-metadata.ts",
+  "./mcp-config.ts",
+  "./pi-tools-agent.ts",
   "./pi-tools-sweep.mjs",
   "./reload-handoff.ts",
   "./sweep-worker.mjs",
