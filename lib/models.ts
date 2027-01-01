@@ -42,11 +42,63 @@ export function isAgyOrchestratorModel(modelId: string | undefined): boolean {
   return typeof modelId === "string" && /^gemini-pro-orchestrator(?:$|[-@])/i.test(modelId.trim());
 }
 
+const DISPLAY_MODEL_NAME_SLUGS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^gemini(?:\s+4)?\s+neon$/i, "gemini-4-neon"],
+  [/^gemini(?:\s+4)?\s+carbon$/i, "gemini-4-carbon"],
+  [/^gemini(?:\s+4)?\s+argon$/i, "gemini-4-argon"],
+  [/^gemini(?:\s+4)?\s+hydrogen$/i, "gemini-4-hydrogen"],
+  [/^gemini(?:\s+4)?\s+helium$/i, "gemini-helium"],
+  [/^gemini\s+3\.8\s+flash$/i, "gemini-3.8-flash"],
+  [/^gemini\s+3\.7\s+flash$/i, "gemini-3.7-flash"],
+  [/^gemini\s+3\.6\s+flash$/i, "gemini-3.6-flash"],
+  [/^gemini\s+3\.5\s+flash$/i, "gemini-3.5-flash"],
+  [/^gemini\s+3\.1\s+pro$/i, "gemini-3.1-pro"],
+  [/^claude\s+opus\s+5\.5$/i, "claude-opus-5-5"],
+  [/^claude\s+sonnet\s+5\.5$/i, "claude-sonnet-5-5"],
+  [/^claude\s+opus\s+4\.6$/i, "claude-opus-4-6"],
+  [/^claude\s+sonnet\s+4\.6$/i, "claude-sonnet-4-6"],
+  [/^orchestrator\s*\(\s*neon\s*\)$/i, "gemini-pro-orchestrator-neon"],
+  [/^orchestrator\s*\(\s*carbon\s*\)$/i, "gemini-pro-orchestrator"],
+  [/^orchestrator\s*\(\s*argon\s*\)$/i, "gemini-pro-orchestrator-argon"],
+];
+
+const DISPLAY_EFFORT_SUFFIX = /\s*\((low|medium|high|xhigh|extra|max)\)\s*$/i;
+
+/**
+ * Convert native `agy` display labels (e.g. `"Gemini Carbon (High)"`,
+ * `"Gemini Neon (Extra)"`, `"Claude Opus 5.5 (High)"` stored in
+ * `~/.gemini/antigravity-cli/settings.json`) into canonical effort-qualified
+ * model slugs. Existing slugs and unrecognized labels are returned trimmed.
+ */
+export function canonicalizeAgyModelIdentifier(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/\s/.test(trimmed)) return trimmed;
+
+  let baseName = trimmed;
+  let effort: AgyEffort | undefined;
+  const effortMatch = baseName.match(DISPLAY_EFFORT_SUFFIX);
+  if (effortMatch) {
+    effort = parseConsultEffortToken(effortMatch[1]);
+    baseName = baseName.slice(0, effortMatch.index).trim();
+  }
+  const collapsed = baseName.replace(/\s+/g, " ");
+  for (const [pattern, slug] of DISPLAY_MODEL_NAME_SLUGS) {
+    if (pattern.test(collapsed)) {
+      return effort ? `${slug}-${effort}` : slug;
+    }
+  }
+  return trimmed;
+}
+
 export function normalizeAgyOrchestratorConfig(raw: unknown): AgyOrchestratorConfig | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
-  const planner = typeof rec.planner === "string" && rec.planner.trim() ? rec.planner.trim() : undefined;
-  const executor = typeof rec.executor === "string" && rec.executor.trim() ? rec.executor.trim() : undefined;
+  const planner =
+    typeof rec.planner === "string" ? canonicalizeAgyModelIdentifier(rec.planner) : undefined;
+  const executor =
+    typeof rec.executor === "string" ? canonicalizeAgyModelIdentifier(rec.executor) : undefined;
   if (!planner && !executor) return undefined;
   return {
     ...(planner ? { planner } : {}),
@@ -79,7 +131,7 @@ export function resolveOrchestratorRoleModel(
   spec: string,
   models: readonly AgyModelInfo[] = ALL_FALLBACK_MODELS,
 ): string | undefined {
-  const trimmed = spec.trim();
+  const trimmed = canonicalizeAgyModelIdentifier(spec) ?? "";
   if (!trimmed) return undefined;
   const eligible = getOrchestratorRoleCatalog(role, models);
   if (eligible.length === 0) return undefined;
@@ -133,8 +185,8 @@ const SHORT_MODEL_PREFIXES: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 export function formatAgyOrchestratorModelShort(modelId: string | undefined): string | undefined {
-  if (!modelId?.trim()) return undefined;
-  const trimmed = modelId.trim();
+  const trimmed = canonicalizeAgyModelIdentifier(modelId);
+  if (!trimmed) return undefined;
   const effort = effortFromId(trimmed);
   const base = effort ? trimmed.replace(EFFORT_SUFFIX, "") : trimmed;
   let shortBase = base;

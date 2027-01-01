@@ -302,3 +302,100 @@ test("Footer displays Orchestrator Planner -> Executor badge and uses planner co
   assert.doesNotMatch(lines[0]!, /• high/);
   assert.match(lines[1]!, /~100k\/1\.0M/);
 });
+
+test("Orchestrator display names from native agy settings normalize to slugs for badge and context window", async (t) => {
+  // Reproduces real ~/.gemini/antigravity-cli/settings.json format ("Gemini Carbon (High)").
+  assert.deepEqual(
+    normalizeAgyOrchestratorConfig({
+      planner: "Gemini Carbon (High)",
+      executor: "gemini-helium-xhigh",
+    }),
+    { planner: "gemini-4-carbon-high", executor: "gemini-helium-xhigh" },
+  );
+  assert.deepEqual(
+    normalizeAgyOrchestratorConfig({
+      planner: "Gemini Neon (Extra)",
+      executor: "Gemini Hydrogen (Medium)",
+    }),
+    { planner: "gemini-4-neon-xhigh", executor: "gemini-4-hydrogen-medium" },
+  );
+  assert.deepEqual(
+    normalizeAgyOrchestratorConfig({
+      planner: "Claude Opus 5.5 (High)",
+      executor: "Claude Sonnet 5.5 (Low)",
+    }),
+    { planner: "claude-opus-5-5-high", executor: "claude-sonnet-5-5-low" },
+  );
+  // Unknown future model names are preserved trimmed rather than dropped.
+  assert.deepEqual(
+    normalizeAgyOrchestratorConfig({ planner: "  Gemini Future (High)  " }),
+    { planner: "Gemini Future (High)" },
+  );
+
+  // Role resolver accepts display names too.
+  assert.equal(resolveOrchestratorRoleModel("planner", "Gemini Carbon (High)"), "gemini-4-carbon-high");
+  assert.equal(resolveOrchestratorRoleModel("executor", "Gemini Helium (Extra)"), "gemini-helium-xhigh");
+
+  // Short badge compacts display names cleanly instead of leaking raw labels.
+  assert.equal(
+    formatAgyOrchestratorBadge({
+      planner: "Gemini Carbon (High)",
+      executor: "gemini-helium-xhigh",
+    }),
+    "carbon-high → helium-xhigh",
+  );
+
+  // Context limit resolves 512k for Gemini display-name planners, 1M for Claude display-name planners,
+  // and keeps the base orchestrator's 512k floor instead of falling back to legacy 300k for unknown planners.
+  assert.equal(
+    resolveAgyEffectiveContextLimit("gemini-pro-orchestrator", {}, { planner: "Gemini Carbon (High)" }),
+    512_000,
+  );
+  assert.equal(
+    resolveAgyEffectiveContextLimit("gemini-pro-orchestrator", {}, { planner: "Gemini Neon (Extra)" }),
+    512_000,
+  );
+  assert.equal(
+    resolveAgyEffectiveContextLimit("gemini-pro-orchestrator", {}, { planner: "Claude Opus 5.5 (High)" }),
+    1_000_000,
+  );
+  assert.equal(
+    resolveAgyEffectiveContextLimit("gemini-pro-orchestrator", {}, { planner: "Gemini Future (High)" }),
+    512_000,
+  );
+  assert.equal(resolveAgyEffectiveContextLimit("Gemini Carbon (High)"), 512_000);
+  assert.equal(resolveAgyEffectiveContextLimit("Claude Opus 5.5 (High)"), 1_000_000);
+
+  // End-to-end footer rendering for the reported screenshot case (~390k/512k, not ~390k/300k).
+  const lines = renderFooterLines({
+    width: 120,
+    cwd: "/tmp/proj",
+    provider: "antigravity",
+    modelId: "gemini-pro-orchestrator",
+    reasoning: false,
+    thinkingLevel: "high",
+    orchestratorBadge: formatAgyOrchestratorBadge({
+      planner: "Gemini Carbon (High)",
+      executor: "gemini-helium-xhigh",
+    }),
+    orchestratorPlannerModelId: "Gemini Carbon (High)",
+    availableProviderCount: 2,
+    agyContextTokens: 390_000,
+    usageTotals: { input: 1_400_000, output: 446_000, cacheRead: 66_000_000, cacheWrite: 0, cost: 15.11 },
+    theme: plainTheme,
+  });
+  assert.match(lines[0]!, /gemini-pro-orchestrator • carbon-high → helium-xhigh/);
+  assert.match(lines[1]!, /~390k\/512k \(76%\)/);
+
+  // Loading native agy settings.json with display names normalizes to slugs.
+  const dir = await mkdtemp(path.join(tmpdir(), "agy-orch-display-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const piFile = path.join(dir, "pi-settings.json");
+  const agyFile = path.join(dir, "agy-settings.json");
+  await writeFile(piFile, JSON.stringify({}));
+  await writeFile(agyFile, JSON.stringify({ orchestrator: { planner: "Gemini Carbon (High)" } }));
+  assert.deepEqual(loadEffectiveAgyOrchestratorConfig(piFile, agyFile), {
+    config: { planner: "gemini-4-carbon-high" },
+    source: "agy",
+  });
+});

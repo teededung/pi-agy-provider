@@ -2,6 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { AGY_COMPACTION_ENTRY } from "./agy-compaction.ts";
 import { AGY_CONVERSATION_STATE_ENTRY } from "./conversation-state.ts";
+import { canonicalizeAgyModelIdentifier } from "./models.ts";
 
 /**
  * Effective native compaction ceiling in agy (~300k tokens for Gemini 3.x models;
@@ -54,29 +55,36 @@ export function parseAgyAutoCompactOverride(
   return Math.min(tokens, maxWindow);
 }
 
+function knownModelContextLimits(
+  modelId: string | undefined,
+): { defaultLimit: number; maxWindow: number } | undefined {
+  const canonical = canonicalizeAgyModelIdentifier(modelId);
+  if (!canonical) return undefined;
+  if (AGY_1M_CLAUDE_MODEL_RE.test(canonical)) {
+    return { defaultLimit: AGY_CLAUDE_CONTEXT_LIMIT, maxWindow: AGY_CLAUDE_CONTEXT_LIMIT };
+  }
+  if (AGY_GEMINI4_MODEL_RE.test(canonical)) {
+    return { defaultLimit: AGY_GEMINI4_CONTEXT_LIMIT, maxWindow: AGY_CLAUDE_CONTEXT_LIMIT };
+  }
+  return undefined;
+}
+
 export function resolveAgyEffectiveContextLimit(
   modelId?: string,
   env: NodeJS.ProcessEnv = process.env,
   orchestrator?: { planner?: string },
 ): number {
-  let defaultLimit = AGY_EFFECTIVE_CONTEXT_LIMIT;
-  let maxWindow = AGY_EFFECTIVE_CONTEXT_LIMIT;
-  const trimmedModel = typeof modelId === "string" ? modelId.trim() : "";
-  const effectiveModelId =
-    /^gemini-pro-orchestrator(?:$|[-@])/i.test(trimmedModel) && orchestrator?.planner?.trim()
-      ? orchestrator.planner.trim()
-      : trimmedModel;
-  if (effectiveModelId) {
-    if (AGY_1M_CLAUDE_MODEL_RE.test(effectiveModelId)) {
-      defaultLimit = AGY_CLAUDE_CONTEXT_LIMIT;
-      maxWindow = AGY_CLAUDE_CONTEXT_LIMIT;
-    } else if (AGY_GEMINI4_MODEL_RE.test(effectiveModelId)) {
-      defaultLimit = AGY_GEMINI4_CONTEXT_LIMIT;
-      maxWindow = AGY_CLAUDE_CONTEXT_LIMIT;
-    }
-  }
-  const override = parseAgyAutoCompactOverride(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, maxWindow);
-  return override ?? defaultLimit;
+  const canonicalModel = canonicalizeAgyModelIdentifier(modelId) ?? "";
+  const plannerLimits =
+    /^gemini-pro-orchestrator(?:$|[-@])/i.test(canonicalModel) && orchestrator?.planner
+      ? knownModelContextLimits(orchestrator.planner)
+      : undefined;
+  const resolved = plannerLimits ?? knownModelContextLimits(canonicalModel) ?? {
+    defaultLimit: AGY_EFFECTIVE_CONTEXT_LIMIT,
+    maxWindow: AGY_EFFECTIVE_CONTEXT_LIMIT,
+  };
+  const override = parseAgyAutoCompactOverride(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, resolved.maxWindow);
+  return override ?? resolved.defaultLimit;
 }
 
 export type AgyFooterMode = "on" | "off";
